@@ -1,0 +1,165 @@
+/// Text, selection and undo, with no drawing. Both panes share it; the diff one is read-only.
+namespace spike
+
+/// One visual row: bytes `start..end` of the text. `hard` rows end at a line break.
+@derive(Copy, Eq) pub struct Row { start: u64, end: u64, hard: bool }
+
+@derive(Eq) pub struct Buffer {
+    text: str = ""
+    anchor: u64 = 0
+    caret: u64 = 0
+    /// Rows wrap after this many characters; 0 never wraps.
+    wrap: u64 = 0
+    undo: Vec<Snap> = []
+}
+@derive(Eq) pub struct Snap { text: str, caret: u64 }
+
+fn is_cont(b: u8) -> bool { b >= 0x80u8 && b < 0xC0u8 }
+
+pub fn next_char(t: str, at: u64) -> u64 {
+    if at >= t.len() { return t.len() }
+    let i = at + 1
+    while i < t.len() && is_cont(t.byte(i)) { i += 1 }
+    i
+}
+
+pub fn prev_char(t: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && is_cont(t.byte(i)) { i -= 1 }
+    i
+}
+
+pub fn Buffer.rows(b: Buffer) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let n: u64 = 0
+    let space: u64 = 0
+    while i < b.text.len() {
+        let c = b.text.byte(i)
+        if c == '\n' {
+            out.push(Row { start, end: i, hard: true })
+            i += 1
+            start = i
+            n = 0
+            space = 0
+            continue
+        }
+        if b.wrap > 0 && n == b.wrap {
+            let cut = if space > start { space } else { i }
+            out.push(Row { start, end: cut, hard: false })
+            start = cut
+            i = cut
+            n = 0
+            space = 0
+            continue
+        }
+        i = next_char(b.text, i)
+        n += 1
+        if c == ' ' { space = i }
+    }
+    out.push(Row { start, end: b.text.len(), hard: true })
+    out
+}
+
+/// Byte offset of a character column in a row, clamped to the row.
+pub fn Buffer.at(b: Buffer, rows: Vec<Row>, row: u64, col: u64) -> u64 {
+    let r = rows[std.num.min(row, rows.len() - 1)]
+    let i = r.start
+    let n: u64 = 0
+    while n < col && i < r.end { i = next_char(b.text, i); n += 1 }
+    // The end of a wrapped row is the start of the next one.
+    if !r.hard && i == r.end && i > r.start { prev_char(b.text, i) } else { i }
+}
+
+pub fn Buffer.place(b: Buffer, rows: Vec<Row>, at: u64) -> (u64, u64) {
+    let k: u64 = 0
+    while k + 1 < rows.len() && rows[k + 1].start <= at { k += 1 }
+    let i = rows[k].start
+    let n: u64 = 0
+    while i < at { i = next_char(b.text, i); n += 1 }
+    (k, n)
+}
+
+pub fn Buffer.span(b: Buffer) -> (u64, u64) {
+    if b.anchor < b.caret { (b.anchor, b.caret) } else { (b.caret, b.anchor) }
+}
+
+pub fn Buffer.selected(b: Buffer) -> str {
+    let (lo, hi) = b.span()
+    b.text[lo..hi].clone()
+}
+
+pub fn Buffer.move_to(mut b: Buffer, at: u64, extend: bool) {
+    b.caret = at
+    if !extend { b.anchor = at }
+}
+
+/// Replaces the selection, or inserts at the caret. An empty `with` deletes.
+pub fn Buffer.replace(mut b: Buffer, with: str) {
+    let (lo, hi) = b.span()
+    if lo == hi && with.is_empty() { return }
+    b.undo.push(Snap { text: b.text.clone(), caret: b.caret })
+    let out = b.text[0..lo].clone()
+    out.push(with)
+    let at = out.len()
+    out.push(b.text[hi..b.text.len()])
+    b.text = move out
+    b.move_to(at, false)
+}
+
+pub fn Buffer.erase(mut b: Buffer, back: bool) {
+    if b.anchor == b.caret {
+        b.anchor = if back { prev_char(b.text, b.caret) } else { next_char(b.text, b.caret) }
+    }
+    b.replace("")
+}
+
+pub fn Buffer.undo_last(mut b: Buffer) {
+    let s = b.undo.pop() catch { std.NotFound => return }
+    b.caret = s.caret
+    b.anchor = s.caret
+    b.text = s.text.clone()
+}
+
+fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80u8
+}
+
+/// Double click takes a word, triple click the whole line.
+pub fn Buffer.pick(mut b: Buffer, at: u64, clicks: u32) {
+    let lo = at
+    let hi = at
+    if clicks >= 3 {
+        while lo > 0 && b.text.byte(lo - 1) != '\n' { lo -= 1 }
+        while hi < b.text.len() && b.text.byte(hi) != '\n' { hi += 1 }
+    } else {
+        while lo > 0 && is_word(b.text.byte(lo - 1)) { lo -= 1 }
+        while hi < b.text.len() && is_word(b.text.byte(hi)) { hi += 1 }
+    }
+    b.anchor = lo
+    b.caret = hi
+}
+
+pub fn Buffer.key(mut b: Buffer, key: ui.KeyIn, mods: ui.Mods) {
+    let rows = b.rows()
+    let (row, col) = b.place(rows, b.caret)
+    let sh = mods.shift
+    let (lo, hi) = b.span()
+    match key {
+        .Left => {
+            let to = if lo != hi && !sh { lo } else if mods.cmd { rows[row].start } else { prev_char(b.text, b.caret) }
+            b.move_to(to, sh)
+        }
+        .Right => {
+            let to = if lo != hi && !sh { hi } else if mods.cmd { rows[row].end } else { next_char(b.text, b.caret) }
+            b.move_to(to, sh)
+        }
+        .Up => { let to = if row == 0 { 0 } else { b.at(rows, row - 1, col) }; b.move_to(to, sh) }
+        .Down => { let to = if row + 1 == rows.len() { b.text.len() } else { b.at(rows, row + 1, col) }; b.move_to(to, sh) }
+        .Home => b.move_to(rows[row].start, sh)
+        .End => b.move_to(rows[row].end, sh)
+        _ => {}
+    }
+}

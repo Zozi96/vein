@@ -1,0 +1,104 @@
+/// `spike` opens the window. `spike --check OUT.png` drives the same code without one:
+/// it types, selects and scrolls through pkg/ui's real input path, prints each result and
+/// saves what the GPU drew.
+namespace spike
+
+fn apply(mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { on(mut s, move m, mut c); c }
+
+fn verdict(name: str, ok: bool, detail: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let mark = if ok { "PASS" } else { "FAIL" }
+    std.sys.Stdio.write_out("$mark  $name  ($detail)\n")?
+    ok
+}
+
+fn check(path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+    let sh = ui.Window.open(920.0, 640.0, "spike", .Dark, .Headless {})
+    if !sh.is_open() { std.sys.Stdio.write_out("FAIL  no renderer\n")?; return 2 }
+    defer sh.close()
+    let w = ui.Scene.open<Msg>(256, 920.0, 640.0)
+    let s = App.new()
+    let _ = w.step_host_with(s, mut sh, draw)
+    let all = true
+    let cmd = ui.Mods { cmd: true }
+
+    // The message pane starts 41 points down; a press gives it the keyboard.
+    w.input_with(mut s, .Down { x: 60.0, y: 60.0 }, draw, apply)
+    w.input_with(mut s, .Up { x: 60.0, y: 60.0 }, draw, apply)
+    w.input_with(mut s, .Commit { text: "Añade una copia" }, draw, apply)
+    w.input_with(mut s, .Key { key: .Enter }, draw, apply)
+    w.input_with(mut s, .Key { key: .Enter }, draw, apply)
+    w.input_with(mut s, .Commit { text: "Discarding changes can be undone, even across the wrapped lines of a long body." }, draw, apply)
+    let _ = w.step_host_with(s, mut sh, draw)
+    all = verdict("multi-line typing", s.message.rows().len() == 4, "${s.message.rows().len()} rows, ${s.message.text.len()} bytes")? && all
+
+    w.input_with(mut s, .Key { key: .Up }, draw, apply)
+    w.input_with(mut s, .Key { key: .Home, mods: ui.Mods { shift: true } }, draw, apply)
+    let part = s.message.selected()
+    all = verdict("keyboard selection", !part.is_empty(), part)? && all
+    w.input_with(mut s, .Key { key: .Right }, draw, apply)
+
+    w.input_with(mut s, .Preedit { text: "´", cursor_start: 2, cursor_end: 2 }, draw, apply)
+    all = verdict("dead key shows while composing", s.composing == "´", s.composing)? && all
+    let before = s.message.text.len()
+    w.input_with(mut s, .Commit { text: "á", composed: true }, draw, apply)
+    all = verdict("dead key commits one letter", s.composing.is_empty() && s.message.text.len() == before + 2, "${s.message.text.len() - before} bytes")? && all
+
+    // Diff: drag from line 2 to line 4, then copy.
+    let _ = w.step_host_with(s, mut sh, draw)
+    w.input_with(mut s, .Down { x: 130.0, y: 278.0 }, draw, apply)
+    w.input_with(mut s, .Move { x: 300.0, y: 318.0 }, draw, apply)
+    w.input_with(mut s, .Up { x: 300.0, y: 318.0 }, draw, apply)
+    let _ = w.step_host_with(s, mut sh, draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 'c' }, mods: cmd }, draw, apply)
+    let copied = match s.copy { .Some(t) => t.clone(), .None => "" }
+    all = verdict("drag across diff lines, copy", copied.split("\n").len() == 3, copied.replace("\n", "|"))? && all
+
+    let k = w.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, k, false)
+    all = verdict("rendered", sh.screenshot(path), path)? && all
+
+    // Scroll through all 5,000 lines with the whole text selected, redrawing each time.
+    w.input_with(mut s, .Key { key: .Char { ch: 'a' }, mods: cmd }, draw, apply)
+    let t0 = std.perf.now_ns()
+    let frames: u64 = 0
+    while s.top + DIFF_ROWS < s.kinds.len() && frames < 2000 {
+        w.input_with(mut s, .Wheel { x: 300.0, y: 400.0, dy: 240.0 }, draw, apply)
+        let k = w.step_host_with(s, mut sh, draw)
+        let _ = sh.present_offscreen(mut w, k, false)
+        frames += 1
+    }
+    let us = (std.perf.now_ns() - t0) / 1000 / std.num.max(frames, 1)
+    all = verdict("scroll 5,000 selected lines", us < 16000, "$frames frames, $us us each")? && all
+    if all { 0 } else { 1 }
+}
+
+fn window() -> u8 needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = App.new()
+    while r.next(mut s,
+        { _s, mut sh => sh.window(ui.app.MAIN, "Vein text prototype", 920.0, 640.0) },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut s, move m, mut c => on(mut s, move m, mut c) }) {
+        if s.copy is .Some(t) {
+            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(t) }
+            s.copy = .None
+        }
+        if s.want_paste {
+            s.want_paste = false
+            let got = ""
+            let _ = r.with_window(ui.app.MAIN) { mut sh => got = sh.clipboard_read() ?? "" }
+            if !got.is_empty() {
+                let _ = r.send(mut s, ui.app.MAIN, .Paste { text: move got }) { mut s, move m, mut c => on(mut s, move m, mut c) }
+            }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let a = std.os.args()
+    provide { ui.WindowHost } {
+        if a.len() == 2 && a[0] == "--check" { check(a[1])? } else { window() }
+    }
+}

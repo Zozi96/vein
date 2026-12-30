@@ -1,0 +1,230 @@
+/// Two panes over the same Buffer: a commit message to edit, and a diff to select from.
+namespace spike
+
+pub const SIZE: f32 = 13.0
+pub const ROW_H: f32 = 20.0
+pub const PAD: f32 = 10.0
+pub const GUTTER: f32 = 74.0
+pub const EDIT_W: f32 = 380.0
+pub const WRAP: u64 = 44
+pub const DIFF_ROWS: u64 = 17
+
+@derive(Copy, Eq, Show) pub enum Pane { Message, Diff }
+
+@derive(Eq) pub enum Msg {
+    Insert { text: str }
+    Paste { text: str }
+    Compose { text: str }
+    Key { pane: Pane, key: ui.KeyIn, mods: ui.Mods }
+    Press { pane: Pane, row: u64, col: u64, extend: bool, clicks: u32 }
+    Drag { pane: Pane, row: u64, col: u64 }
+    Release
+    Scroll { dx: f32, rows: f32 }
+}
+
+pub struct App {
+    message: Buffer
+    diff: Buffer
+    diff_rows: Vec<Row>
+    kinds: Vec<u8>
+    active: Pane = .Message
+    /// Uncommitted IME or dead-key text, drawn underlined at the caret.
+    composing: str = ""
+    down: bool = false
+    top: u64 = 0
+    x: f32 = 0.0
+    /// The loop in main owns the clipboard; `on` only leaves requests.
+    copy: Option<str> = .None
+    want_paste: bool = false
+    last: str = "nothing yet"
+}
+
+/// A 5,000-line diff, so scrolling and long selections are exercised for real.
+pub fn App.new() -> App {
+    let t = ""
+    let kinds: Vec<u8> = []
+    let signs: Vec<u8> = [' ', '-', '+', '+', ' ']
+    for i: u64 in 0..1000 {
+        t.push("pub fn discard_$i(repo: Repo, paths: Vec<str>) needs { Git } fails { GitError } {\n")
+        t.push("    git.restore(repo, paths)?\n")
+        t.push("    // Copy first, so Undo can bring back the change: año, mañana.\n")
+        t.push("    let snap = snapshot.take(repo, paths)?\n")
+        t.push("}\n")
+        for k in signs { kinds.push(k) }
+    }
+    let diff = Buffer { text: move t }
+    let rows = diff.rows()
+    App { message: Buffer { wrap: WRAP }, diff: move diff, diff_rows: move rows, kinds: move kinds }
+}
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn frame(c: u32) -> ui.Style {
+    ui.Style { bg: .Some(rgb(0x0e0809u32)), radius: 6.0, clip_children: true, border_w: 1.0, border: .Some(rgb(c)) }
+}
+
+/// Which keys the pane takes; the rest go on to the window.
+fn takes(pane: Pane, key: ui.KeyIn, m: ui.Mods) -> bool {
+    match key {
+        .Left | .Right | .Up | .Down | .Home | .End => true
+        .Enter | .Backspace | .Delete | .Space => pane == .Message
+        .PageUp | .PageDown => pane == .Diff
+        .Char { ch } => m.cmd && (ch == 'c' || ch == 'a' || (pane == .Message && (ch == 'v' || ch == 'x' || ch == 'z')))
+        _ => false
+    }
+}
+
+/// `text[from..to]` measured, so accents and wide characters land where they are drawn.
+fn width(mut v: ui.View<Msg>, t: str, from: u64, to: u64, f: ui.Font) -> f32 {
+    if to <= from { 0.0 } else { v.measure_text(t[from..to].clone(), f) }
+}
+
+/// Paints rows `first..` of a buffer: selection, text, then the caret.
+fn paint(mut v: ui.View<Msg>, b: Buffer, rows: Vec<Row>, first: u64, count: u64, left: f32, live: bool, composing: str) {
+    let f = ui.Font.sized(SIZE, ui.FACE_MONO)
+    let (lo, hi) = b.span()
+    let last = std.num.min(first + count, rows.len())
+    for k in first..last {
+        let r = rows[k]
+        let y = PAD + (k - first).to_f32() * ROW_H
+        let a = std.num.max(lo, r.start)
+        let z = std.num.min(hi, r.end)
+        if lo < hi && a <= z && lo <= r.end && hi > r.start {
+            let x0 = width(mut v, b.text, r.start, a, f)
+            // A selected line break shows as a short tail.
+            let tail: f32 = if r.hard && hi > r.end { 6.0 } else { 0.0 }
+            let w = width(mut v, b.text, a, z, f) + tail
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + x0, y, w, ROW_H), fill: rgb(0x7a1a30u32) })
+        }
+    }
+    for k in first..last {
+        let r = rows[k]
+        if r.end == r.start { continue }
+        let y = PAD + (k - first).to_f32() * ROW_H
+        let t = b.text[r.start..r.end].clone()
+        let _ = v.paint_text(t, ui.PaintText { at: ui.Rect.new(left, y + 2.0, 2000.0, 16.0), color: rgb(0xf5ecedu32), font: f })
+    }
+    if !live { return }
+    let (row, _) = b.place(rows, b.caret)
+    if row < first || row >= last { return }
+    let y = PAD + (row - first).to_f32() * ROW_H
+    let x = left + width(mut v, b.text, rows[row].start, b.caret, f)
+    let cw = if composing.is_empty() { 0.0 } else { v.measure_text(composing, f) }
+    if cw > 0.0 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, cw, ROW_H), fill: rgb(0x2a181cu32) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + 17.0, cw, 1.0), fill: rgb(0xe8304fu32) })
+        let _ = v.paint_text(composing, ui.PaintText { at: ui.Rect.new(x, y + 2.0, cw + 4.0, 16.0), color: rgb(0xf5ecedu32), font: f })
+    }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + cw, y + 1.0, 1.5, 18.0), fill: rgb(0xe8304fu32) })
+}
+
+/// One handler for both panes. `left` is where column 0 is drawn, `adv` the width of a character.
+fn reply(e: ui.InputEvent, pane: Pane, first: u64, left: f32, adv: f32, down: bool) -> ui.Reply<Msg> {
+    let fy = (e.y - PAD) / ROW_H
+    let fx = (e.x - left) / adv + 0.5
+    let row = first + (if fy > 0.0 { fy.to_u64() } else { 0 })
+    let col: u64 = if fx > 0.0 { fx.to_u64() } else { 0 }
+    match e.kind {
+        .Down { button, clicks } => if button == .Left { .Send(.Press { pane, row, col, extend: e.mods.shift, clicks }) } else { .Pass }
+        .Move => if down { .Send(.Drag { pane, row, col }) } else { .Pass }
+        .Up => .Send(.Release)
+        .Cancel => .Send(.Release)
+        .Wheel { dx, dy, .. } => if pane == .Diff {
+            // Linux reports no horizontal wheel, so Shift turns the vertical one.
+            if e.mods.shift && dx == 0.0 { .Send(.Scroll { dx: dy, rows: 0.0 }) } else { .Send(.Scroll { dx, rows: dy / ROW_H }) }
+        } else { .Pass }
+        .Text { text } => if pane == .Message { .Send(.Insert { text: text.clone() }) } else { .Pass }
+        .Composing { text, .. } => if pane == .Message { .Send(.Compose { text: text.clone() }) } else { .Pass }
+        .Key { key, .. } => if takes(pane, key, e.mods) { .Send(.Key { pane, key, mods: e.mods }) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let mono = ui.Font.sized(SIZE, ui.FACE_MONO)
+    let adv = std.num.max(v.measure_text("0", mono), 1.0)
+    let root = v.style(ui.Style { bg: .Some(rgb(0x150c0eu32)) })
+    let quiet = v.style(ui.Style { color: .Some(rgb(0xc4b0b3u32)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let on_style = v.style(frame(0xb3132fu32))
+    let off_style = v.style(frame(0x382126u32))
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0), style: root }) { mut v =>
+        v.text("l1", "Commit message: type here, accents too", quiet)
+        let rows = s.message.rows()
+        v.col("message", ui.Box { w: .Fixed(EDIT_W), h: .Fixed(PAD * 2.0 + ROW_H * 7.0), style: if s.active == .Message { on_style } else { off_style } }) { mut v =>
+            paint(mut v, s.message, rows, 0, 7, PAD, s.active == .Message, s.composing)
+        }
+        v.on_input { move e => reply(e, .Message, 0, PAD, adv, s.down) }
+        v.text("l2", "Diff: drag to select, copy, scroll", quiet)
+        v.col("diff", ui.Box { w: .Fill, h: .Fixed(PAD * 2.0 + ROW_H * DIFF_ROWS.to_f32()), style: if s.active == .Diff { on_style } else { off_style } }) { mut v =>
+            let end = std.num.min(s.top + DIFF_ROWS, s.kinds.len())
+            for k in s.top..end {
+                let y = PAD + (k - s.top).to_f32() * ROW_H
+                if s.kinds[k] != ' ' {
+                    let bg = if s.kinds[k] == '+' { 0x0d2e2au32 } else { 0x3b1b10u32 }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, y, 2000.0, ROW_H), fill: rgb(bg) })
+                }
+            }
+            paint(mut v, s.diff, s.diff_rows, s.top, DIFF_ROWS, GUTTER - s.x, false, "")
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, 1.0, GUTTER - 8.0, PAD * 2.0 + ROW_H * DIFF_ROWS.to_f32() - 2.0), fill: rgb(0x1f1215u32) })
+            for k in s.top..end {
+                let y = PAD + (k - s.top).to_f32() * ROW_H
+                let sign = if s.kinds[k] == '+' { "+" } else if s.kinds[k] == '-' { "-" } else { " " }
+                let _ = v.paint_text("${k + 1}", ui.PaintText { at: ui.Rect.new(8.0, y + 2.0, 40.0, 16.0), color: rgb(0x9c878bu32), font: mono })
+                let _ = v.paint_text(sign, ui.PaintText { at: ui.Rect.new(52.0, y + 2.0, 12.0, 16.0), color: rgb(if s.kinds[k] == '+' { 0x5cc8b0u32 } else { 0xff9466u32 }), font: mono })
+            }
+        }
+        v.on_input { move e => reply(e, .Diff, s.top, GUTTER - s.x, adv, s.down) }
+        v.text("state", "Last: ${s.last}", quiet)
+    }
+}
+
+pub fn on(mut s: App, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Insert { text } => { s.composing = ""; s.message.replace(text); s.last = "typed ${text.len()} bytes" }
+        .Paste { text } => { s.message.replace(text); s.last = "pasted ${text.len()} bytes" }
+        .Compose { text } => { s.composing = text.clone(); s.last = "composing" }
+        .Press { pane, row, col, extend, clicks } => {
+            s.active = pane
+            s.down = true
+            if pane == .Message {
+                let at = s.message.at(s.message.rows(), row, col)
+                if clicks > 1 { s.message.pick(at, clicks) } else { s.message.move_to(at, extend) }
+            } else {
+                let at = s.diff.at(s.diff_rows, row, col)
+                if clicks > 1 { s.diff.pick(at, clicks) } else { s.diff.move_to(at, extend) }
+            }
+        }
+        .Drag { pane, row, col } => {
+            if pane == .Message { let at = s.message.at(s.message.rows(), row, col); s.message.move_to(at, true) }
+            else { let at = s.diff.at(s.diff_rows, row, col); s.diff.move_to(at, true) }
+        }
+        .Release => s.down = false
+        .Scroll { dx, rows } => {
+            let y = std.num.clamp(s.top.to_f32() + rows, 0.0, (s.kinds.len() - DIFF_ROWS).to_f32())
+            s.top = y.to_u64()
+            s.x = std.num.clamp(s.x + dx, 0.0, 900.0)
+        }
+        .Key { pane, key, mods } => match key {
+            .Char { ch } => {
+                if ch == 'a' {
+                    if pane == .Message { s.message.anchor = 0; s.message.caret = s.message.text.len() }
+                    else { s.diff.anchor = 0; s.diff.caret = s.diff.text.len() }
+                } else if ch == 'v' { s.want_paste = true }
+                else if ch == 'z' { s.message.undo_last(); s.last = "undo" }
+                else {
+                    let t = if pane == .Message { s.message.selected() } else { s.diff.selected() }
+                    s.last = "copied ${t.len()} bytes"
+                    if !t.is_empty() { s.copy = .Some(move t) }
+                    if ch == 'x' { s.message.replace("") }
+                }
+            }
+            .Enter => s.message.replace("\n")
+            .Space => s.message.replace(" ")
+            .Backspace => s.message.erase(true)
+            .Delete => s.message.erase(false)
+            .PageUp => s.top = std.u64.saturating_sub(s.top, DIFF_ROWS)
+            .PageDown => s.top = std.num.min(s.top + DIFF_ROWS, s.kinds.len() - DIFF_ROWS)
+            _ => if pane == .Message { s.message.key(key, mods) } else { s.diff.key(key, mods) }
+        }
+    }
+}

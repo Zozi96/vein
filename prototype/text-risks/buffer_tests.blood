@@ -1,0 +1,36 @@
+namespace spike
+
+fn filled(t: str, wrap: u64) -> Buffer {
+    let b = Buffer { wrap }
+    b.replace(t)
+    b
+}
+
+test "accents and line breaks are edited as whole characters" {
+    let b = filled("año\nmañana", 0)
+    assert b.rows().len() == 2
+    b.key(.Up, ui.Mods {})
+    assert b.caret == 4
+    b.key(.Left, ui.Mods {})
+    b.erase(true)
+    assert b.text == "ao\nmañana"
+    b.undo_last()
+    assert b.text == "año\nmañana"
+}
+
+test "long lines wrap at spaces without losing a byte" {
+    let b = filled("one two three four five", 9)
+    let out = ""
+    for r in b.rows() { out.push(b.text[r.start..r.end]) }
+    assert out == b.text
+    assert b.rows().len() == 3
+}
+
+test "a selection across lines copies exactly those lines" {
+    let b = filled("fn a() {\n    b()\n}\n", 0)
+    b.move_to(3, false)
+    b.move_to(16, true)
+    assert b.selected() == "a() {\n    b()"
+    b.pick(4, 2)
+    assert b.selected() == "a"
+}
