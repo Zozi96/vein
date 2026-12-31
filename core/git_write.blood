@@ -23,7 +23,12 @@ pub fn unstage_all(repo: str) needs { std.sys.Process, std.sys.Env } fails { Vei
     }
 }
 
+priv fn refuse_unless_text(fd: FileDiff) fails { VeinError } {
+    if !can_patch(fd) { fail .InvalidInput { detail: "${fd.new_path} is not UTF-8 text: stage or unstage the whole file" } }
+}
+
 pub fn stage_hunk(repo: str, fd: FileDiff, hunk_idx: u64) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    refuse_unless_text(fd)?
     let patch = match build_hunk_patch(fd, hunk_idx) {
         .Some(p) => p
         .None => fail .InvalidInput { detail: "hunk index out of bounds" }
@@ -32,6 +37,7 @@ pub fn stage_hunk(repo: str, fd: FileDiff, hunk_idx: u64) needs { std.sys.Proces
 }
 
 pub fn unstage_hunk(repo: str, fd: FileDiff, hunk_idx: u64) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    refuse_unless_text(fd)?
     let patch = match build_hunk_patch(fd, hunk_idx) {
         .Some(p) => p
         .None => fail .InvalidInput { detail: "hunk index out of bounds" }
@@ -40,6 +46,7 @@ pub fn unstage_hunk(repo: str, fd: FileDiff, hunk_idx: u64) needs { std.sys.Proc
 }
 
 pub fn stage_lines(repo: str, fd: FileDiff, hunk_idx: u64, selected_lines: [u64]) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    refuse_unless_text(fd)?
     let patch = match build_lines_patch(fd, hunk_idx, selected_lines, false) {
         .Some(p) => p
         .None => fail .InvalidInput { detail: "no changed lines selected to stage" }
@@ -48,6 +55,7 @@ pub fn stage_lines(repo: str, fd: FileDiff, hunk_idx: u64, selected_lines: [u64]
 }
 
 pub fn unstage_lines(repo: str, fd: FileDiff, hunk_idx: u64, selected_lines: [u64]) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    refuse_unless_text(fd)?
     let patch = match build_lines_patch(fd, hunk_idx, selected_lines, true) {
         .Some(p) => p
         .None => fail .InvalidInput { detail: "no changed lines selected to unstage" }
@@ -66,9 +74,26 @@ pub fn git_commit(repo: str, message: str, amend: bool) needs { std.sys.Process,
     }
 }
 
+priv fn ref_exists(repo: str, full_ref: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    (try run_git(repo, ["show-ref", "--verify", "--quiet", full_ref.clone()])) is .Ok(_)
+}
+
+/// Checks out the Branch `name`. For a remote Branch (`origin/fix`) that is the local Branch that
+/// follows it (`fix`), created when there is none, so HEAD never ends up detached.
 pub fn checkout_branch(repo: str, name: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    if (try run_git(repo, ["switch", name.clone()])).ok() is .None {
-        let _ = run_git(repo, ["checkout", name.clone()])?
+    if ref_exists(repo, "refs/heads/$name") {
+        let _ = run_git(repo, ["switch", "--no-guess", name.clone()])?
+        return
+    }
+    if !ref_exists(repo, "refs/remotes/$name") { fail .NotFound { detail: "Branch $name" } }
+    let local = name.clone()
+    for r in list_remotes(repo)? {
+        if name.starts_with("${r.name}/") { local = name[(r.name.len() + 1)..name.len()].clone() }
+    }
+    if ref_exists(repo, "refs/heads/$local") {
+        let _ = run_git(repo, ["switch", "--no-guess", local])?
+    } else {
+        let _ = run_git(repo, ["switch", "-c", local, "--track", name.clone()])?
     }
 }
 
@@ -183,10 +208,15 @@ pub fn git_merge_abort(repo: str) needs { std.sys.Process, std.sys.Env } fails {
     let _ = run_git(repo, ["merge", "--abort"])?
 }
 
+pub fn stash_args() -> Vec<str> { ["stash", "list", "--format=%gd%x1f%s"] }
+
 pub fn stash_list(repo: str) -> Vec<StashEntry> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    let out = run_git(repo, ["stash", "list", "--format=%gd%x1f%s"])?
+    parse_stashes(run_git(repo, stash_args())?.stdout)
+}
+
+pub fn parse_stashes(raw: str) -> Vec<StashEntry> {
     let entries: Vec<StashEntry> = []
-    let lines = out.stdout.split("\n")
+    let lines = raw.split("\n")
     let idx: u64 = 0
     for line in lines {
         if line.trim().is_empty() { continue }

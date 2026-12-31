@@ -1,289 +1,456 @@
-/// State transitions, Git/GitHub action dispatch, and Command Palette execution.
+/// State transitions: what each message does to the application and to the repository.
 namespace vein
 
 priv fn set_err(mut s: AppState, err: vein_core.VeinError) {
-    match err {
-        .GitTooOld { .. } => {
-            s.git_version_error = err.message()
-            s.error_notice = err.message()
-        }
-        _ => {
-            s.error_notice = err.message()
-        }
-    }
+    s.error_notice = err.message()
     s.notice = ""
 }
 
-priv fn set_ok(mut s: AppState, msg: str) {
-    s.notice = msg.clone()
+/// Shows a result for a few seconds.
+priv fn say(mut s: AppState, en: str, es: str) {
+    s.notice = if s.locale is .Es { es.clone() } else { en.clone() }
+    s.notice_ns = std.perf.now_ns()
     s.error_notice = ""
 }
 
 priv fn persist_cfg(mut s: AppState) needs { std.sys.Env, std.sys.Fs } {
-    if s.mock_mode { return }
-    let tabs: Vec<vein_core.RepoTab> = []
-    for i in 0..s.tabs.len() {
-        tabs.push(s.tabs[i].tab.clone())
-    }
-    s.config.tabs = move tabs
+    if s.mock_mode || !s.persist { return }
+    s.config.tabs = [t.tab.clone() for t in s.tabs]
     s.config.active_tab = s.active_tab
     let p = vein_core.config_path()
     let _ = try vein_core.save_config(p, s.config)
 }
 
-priv fn build_diff_buffer_text(diffs: [vein_core.FileDiff]) -> str {
-    let out = ""
-    for fd in diffs {
-        if fd.is_binary {
-            out.push("[binary file: ${fd.new_path}]\n")
-            continue
+/// The repository of the active tab, or `.None` when there is nothing to run `git` on.
+priv fn active_repo(s: AppState) -> Option<str> {
+    if s.mock_mode || s.tabs.is_empty() { return .None }
+    .Some(s.tabs[s.active_tab].tab.path.clone())
+}
+
+// ---- What the tab shows ----
+
+/// Makes the rows and the text of the diff on screen again.
+priv fn lay_out_diff(mut tab: RepoTabState, mode: vein_core.DiffMode) {
+    tab.diff_lines = []
+    tab.diff_hunk = 0
+    if tab.diff_idx >= tab.current_diffs.len() {
+        tab.diff_rows = []
+        tab.diff_cols = 0
+        tab.diff_buffer.set_text("")
+        return
+    }
+    let fd = tab.current_diffs[tab.diff_idx]
+    tab.diff_rows = diff_rows(fd, mode)
+    tab.diff_buffer.set_text(rows_text(fd, tab.diff_rows, mode, tab.diff_right))
+    let cols: u64 = 0
+    for h in fd.hunks {
+        for l in h.lines { cols = std.num.max(cols, vein_core.display_width_range(l.text, 0, l.text.len())) }
+    }
+    tab.diff_cols = cols
+}
+
+/// Shows `diffs`. When they are of the file already on screen the scroll stays, and when nothing
+/// changed so does everything else.
+priv fn put_diffs(mut tab: RepoTabState, mode: vein_core.DiffMode, move diffs: Vec<vein_core.FileDiff>) {
+    if tab.current_diffs == diffs { return }
+    let before = if tab.shown_diff() is .Some(fd) { fd.new_path.clone() } else { "" }
+    tab.current_diffs = move diffs
+    tab.diff_idx = 0
+    for i in 0..tab.current_diffs.len() {
+        if tab.current_diffs[i].new_path == before { tab.diff_idx = i }
+    }
+    let after = if tab.shown_diff() is .Some(fd) { fd.new_path.clone() } else { "" }
+    if after != before || after.is_empty() {
+        tab.diff_y = 0.0
+        tab.diff_x = 0.0
+    }
+    lay_out_diff(mut tab, mode)
+}
+
+/// Selects a file that is still in Pending Changes: the same one, or the first of its list.
+priv fn settle_selected_file(mut tab: RepoTabState) {
+    let other: Option<str> = .None
+    for f in tab.pending.files {
+        if f.path == tab.selected_path {
+            if (tab.selected_staged && f.staged) || (!tab.selected_staged && f.unstaged) { return }
+            // It moved whole to the other list, as when it is staged.
+            tab.selected_staged = f.staged
+            return
         }
-        for h in fd.hunks {
-            out.push(h.header)
-            out.push("\n")
-            for ln in h.lines {
-                out.push(ln.text)
-                out.push("\n")
+        if other is .None && ((tab.selected_staged && f.staged) || (!tab.selected_staged && f.unstaged)) { other = .Some(f.path.clone()) }
+    }
+    if other is .Some(p) {
+        tab.selected_path = p
+    } else if tab.pending.files.is_empty() {
+        tab.selected_path = ""
+    } else {
+        tab.selected_path = tab.pending.files[0].path.clone()
+        tab.selected_staged = tab.pending.files[0].staged
+    }
+}
+
+priv fn is_untracked(tab: RepoTabState, path: str) -> bool {
+    for f in tab.pending.files { if f.path == path { return f.kind == .Untracked } }
+    false
+}
+
+/// Reads the diff of what is selected in the active tab.
+priv fn load_diff(mut s: AppState) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(repo) = active_repo(s) else { return }
+    let ti = s.active_tab
+    let mode = s.config.diff_mode
+    if s.tabs[ti].right_mode == .CommitDetails {
+        if s.tabs[ti].selected_commit_idx is .Some(ci) && ci < s.tabs[ti].commits.len() {
+            let oid = s.tabs[ti].commits[ci].oid.clone()
+            put_diffs(mut s.tabs[ti], mode, vein_core.commit_diff(repo, oid) catch { _ => [] })
+        }
+        return
+    }
+    settle_selected_file(mut s.tabs[ti])
+    let path = s.tabs[ti].selected_path.clone()
+    let staged = s.tabs[ti].selected_staged
+    let untracked = is_untracked(s.tabs[ti], path)
+    let diffs = if path.is_empty() { [] } else { vein_core.working_diff(repo, path, staged, untracked) catch { _ => [] } }
+    put_diffs(mut s.tabs[ti], mode, move diffs)
+}
+
+/// Finds where each Branch's tip is in the history, for its colour and to jump to it.
+priv fn find_branch_rows(mut tab: RepoTabState) {
+    let at: Map<str, u64> = Map.new()
+    for b in tab.branches { at.insert(b.target_oid.clone(), std.u64.MAX) }
+    for i in 0..tab.commits.len() {
+        if at.contains(tab.commits[i].oid) { at.insert(tab.commits[i].oid.clone(), i) }
+    }
+    let rows: Vec<Option<u64>> = []
+    for b in tab.branches {
+        let i = at.lookup(b.target_oid) ?? std.u64.MAX
+        rows.push(if i == std.u64.MAX { .None } else { .Some(i) })
+    }
+    tab.branch_rows = move rows
+}
+
+/// Puts a history in the Graph, with the same commit selected.
+priv fn put_commits(mut tab: RepoTabState, move commits: Vec<vein_core.Commit>, move rows: Vec<vein_core.GraphRow>) {
+    let selected = ""
+    if tab.selected_commit_idx is .Some(i) && i < tab.commits.len() { selected = tab.commits[i].oid.clone() }
+    tab.commits = move commits
+    tab.graph_rows = move rows
+    tab.selected_commit_idx = .None
+    if !selected.is_empty() {
+        for i in 0..tab.commits.len() {
+            if tab.commits[i].oid == selected {
+                tab.selected_commit_idx = .Some(i)
+                break
             }
         }
     }
-    out
 }
 
-priv fn sync_diff_buffer(mut tab: RepoTabState) {
-    let text = build_diff_buffer_text(tab.current_diffs)
-    tab.diff_buffer.set_text(text)
-    tab.diff_scroll = vein_core.ScrollState {}
-    tab.selected_diff_lines = []
-    tab.selected_diff_hunk = 0
-}
-
-pub fn refresh_tab(mut tab: RepoTabState, lfs_installed: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { vein_core.VeinError } {
-    let repo = tab.tab.path.clone()
-    tab.pending = vein_core.git_status(repo)?
-    tab.branches = vein_core.list_branches(repo)?
-    tab.tags = vein_core.list_tags(repo)?
-    tab.remotes = vein_core.list_remotes(repo)?
-    tab.stashes = vein_core.stash_list(repo) catch { _ => [] }
-    tab.submodules = vein_core.list_submodules(repo)
-    tab.worktrees = vein_core.list_worktrees(repo) catch { _ => [] }
-    if lfs_installed {
-        tab.lfs_files = vein_core.lfs_files(repo)
-    }
-    tab.commits = vein_core.log_commits(repo, 2000, 0)?
-    let head = tab.pending.head_oid.clone()
-    tab.graph_rows = vein_core.compute_graph(tab.commits, head)
-    if tab.selected_commit_idx is .None && !tab.commits.is_empty() {
-        tab.selected_commit_idx = .Some(0)
-    }
-    if tab.right_mode == .PendingChanges {
-        if tab.selected_file_idx is .Some(fi) && fi < tab.pending.files.len() {
-            let f = tab.pending.files[fi]
-            tab.current_diffs = vein_core.working_diff(repo, f.path, tab.selected_file_staged, f.kind == .Untracked) catch { _ => [] }
-            sync_diff_buffer(mut tab)
+/// Shows what `git` answered about the repository of tab `ti`.
+priv fn put_repo(mut s: AppState, ti: u64, move d: vein_core.RepoData) {
+    let same_history = d.history_key == s.tabs[ti].history_key && !s.tabs[ti].graph_rows.is_empty()
+    let has_more = d.has_more()
+    s.tabs[ti].epoch += 1
+    s.tabs[ti].pending = d.pending.clone()
+    s.tabs[ti].branches = d.branches.clone()
+    s.tabs[ti].tags = d.tags.clone()
+    s.tabs[ti].remotes = d.remotes.clone()
+    s.tabs[ti].stashes = d.stashes.clone()
+    s.tabs[ti].submodules = d.submodules.clone()
+    s.tabs[ti].worktrees = d.worktrees.clone()
+    s.tabs[ti].lfs_files = d.lfs_files.clone()
+    s.tabs[ti].fetched_at = d.fetched_at
+    if !same_history {
+        // Far down a long history the first page would take the rows on screen away.
+        let far = s.tabs[ti].graph_y + s.win_h > vein_core.FIRST_PAGE.to_f32() * GRAPH_ROW_H
+        if !(has_more && far && s.tabs[ti].history_full) {
+            let rows = vein_core.compute_graph(d.commits, d.pending.head_oid)
+            put_commits(mut s.tabs[ti], d.commits.clone(), move rows)
         }
-    } else if tab.selected_commit_idx is .Some(ci) && ci < tab.commits.len() {
-        let oid = tab.commits[ci].oid.clone()
-        tab.current_diffs = vein_core.commit_diff(repo, oid) catch { _ => [] }
-        sync_diff_buffer(mut tab)
+        s.tabs[ti].history_key = d.history_key.clone()
+        s.tabs[ti].history_full = !has_more
+        if has_more { s.jobs.push(.History { repo: s.tabs[ti].tab.path.clone(), head: d.pending.head_oid.clone(), key: d.history_key.clone() }) }
     }
+    find_branch_rows(mut s.tabs[ti])
+}
+
+/// Reads the active tab again, now: after something Vein did to the repository.
+pub fn reload(mut s: AppState) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(repo) = active_repo(s) else { return }
+    let ti = s.active_tab
+    let first = s.tabs[ti].graph_rows.is_empty()
+    match (try vein_core.read_repo(repo)) {
+        .Ok(d) => put_repo(mut s, ti, move d)
+        .Err(e) => { set_err(mut s, e); return }
+    }
+    load_diff(mut s)
+    if first && on_github(s.tabs[ti]) { s.jobs.push(.GitHub { repo }) }
+}
+
+pub fn on_github(tab: RepoTabState) -> bool {
+    for r in tab.remotes { if r.fetch_url.contains("github.com") { return true } }
+    false
+}
+
+/// Shows the result of a local change and reads the repository again.
+priv fn after(mut s: AppState, move res: Result<(), vein_core.VeinError>, en: str, es: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    reload(mut s)
+    match res {
+        .Ok(_) => if !en.is_empty() { say(mut s, en, es) }
+        .Err(e) => set_err(mut s, e)
+    }
+}
+
+/// Like `after`, for a change that Undo can take back with `act`.
+priv fn after_undoable(mut s: AppState, move res: Result<(), vein_core.VeinError>, move act: vein_core.UndoAction, en: str, es: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if res is .Ok(_) { s.tabs[s.active_tab].undo.push(move act) }
+    after(mut s, move res, en, es)
 }
 
 pub fn open_repo_tab(mut s: AppState, raw_path: str, kind: vein_core.TabKind) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let p = raw_path.trim()
     if p.is_empty() { return }
-    // Focus existing tab if already open.
+    let root = if s.mock_mode { p.clone() } else { vein_core.open_repo(p) catch { e => { set_err(mut s, e); return } } }
+    s.modal = .None
+    s.error_notice = ""
     for i in 0..s.tabs.len() {
-        if s.tabs[i].tab.path == p {
-            s.active_tab = i
-            s.modal = .None
-            persist_cfg(mut s)
+        if s.tabs[i].tab.path == root {
+            select_tab(mut s, i)
             return
         }
     }
-    if s.mock_mode {
-        let rt = RepoTabState { tab: vein_core.RepoTab { path: p.clone(), title: vein_core.repo_display_name(p), kind } }
-        s.tabs.push(move rt)
-        s.active_tab = s.tabs.len() - 1
-        s.modal = .None
-        return
-    }
-    let root = vein_core.open_repo(p) catch { e => { set_err(mut s, e); return } }
-    s.git_version_error = ""
-    s.lfs_installed = vein_core.lfs_available()
-    let title = vein_core.repo_display_name(root)
-    let tab = RepoTabState { tab: vein_core.RepoTab { path: root.clone(), title, kind } }
-    let r = try refresh_tab(mut tab, s.lfs_installed)
-    if r is .Err(e) {
-        set_err(mut s, e)
-        return
-    }
+    s.tabs.push(RepoTabState { tab: vein_core.RepoTab { path: root.clone(), title: vein_core.repo_display_name(root), kind } })
     vein_core.record_recent_repo(mut s.config, root)
-    s.tabs.push(move tab)
-    s.active_tab = s.tabs.len() - 1
-    s.modal = .None
-    s.notice = ""
-    s.error_notice = ""
+    select_tab(mut s, s.tabs.len() - 1)
+}
+
+/// Shows tab `i`, and reads its repository if it is the first time.
+pub fn select_tab(mut s: AppState, i: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    s.active_tab = i
     persist_cfg(mut s)
+    if s.tabs[i].graph_rows.is_empty() { reload(mut s) }
+}
+
+// ---- Background work ----
+
+priv fn tab_of(s: AppState, repo: str) -> Option<u64> {
+    for i in 0..s.tabs.len() { if s.tabs[i].tab.path == repo { return .Some(i) } }
+    .None
+}
+
+/// Starts a network operation. One at a time: git locks what they change.
+priv fn start_remote(mut s: AppState, move op: PendingAuthRetry, secret: Option<str>) {
+    if s.mock_mode { return }
+    if !s.busy.is_empty() {
+        say(mut s, "Wait for ${s.busy} to finish", "Espera a que termine ${s.busy}")
+        return
+    }
+    let repo = if s.tabs.is_empty() { "" } else { s.tabs[s.active_tab].tab.path.clone() }
+    if repo.is_empty() && !(op is .Clone { .. }) { return }
+    s.busy = match op {
+        .None => ""
+        .Clone { .. } => "clone"
+        .Fetch { .. } => "fetch"
+        .Pull { .. } => "pull"
+        .Push { .. } | .DeleteRemoteBranch { .. } => "push"
+    }
+    s.jobs.push(.Remote { repo, op: move op, secret: secret.clone() })
+}
+
+priv fn start_gh(mut s: AppState, move act: GhAction) {
+    let .Some(repo) = active_repo(s) else { return }
+    if !s.busy.is_empty() { return }
+    s.busy = "gh"
+    s.jobs.push(.Gh { repo, act: move act })
+}
+
+/// Reads the repository of tab `ti` again if it is the one on screen; the rest wait for `select_tab`.
+priv fn reload_if_shown(mut s: AppState, repo: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if tab_of(s, repo) is .Some(ti) {
+        if ti == s.active_tab { reload(mut s) } else { s.tabs[ti].graph_rows = [] }
+    }
+}
+
+/// Takes the answer of a background job.
+pub fn finish(mut s: AppState, move done: JobDone) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if s.running > 0 { s.running -= 1 }
+    match move done {
+        .Nothing => {}
+        .History { repo, key, commits, rows } => if tab_of(s, repo) is .Some(ti) && s.tabs[ti].history_key == key {
+            put_commits(mut s.tabs[ti], move commits, move rows)
+            s.tabs[ti].history_full = true
+            find_branch_rows(mut s.tabs[ti])
+        }
+        .Reload { repo, epoch, data, path, diffs } => if tab_of(s, repo) is .Some(ti) && s.tabs[ti].epoch == epoch {
+            put_repo(mut s, ti, move data)
+            if s.tabs[ti].right_mode != .PendingChanges { return }
+            let staged = s.tabs[ti].selected_staged
+            settle_selected_file(mut s.tabs[ti])
+            if s.tabs[ti].selected_path == path && s.tabs[ti].selected_staged == staged {
+                put_diffs(mut s.tabs[ti], s.config.diff_mode, move diffs)
+            } else if ti == s.active_tab {
+                load_diff(mut s)
+            }
+        }
+        .GitHub { repo, status, prs, issues } => if tab_of(s, repo) is .Some(ti) {
+            s.tabs[ti].gh_status = status
+            s.tabs[ti].gh_loaded = true
+            s.tabs[ti].prs = move prs
+            s.tabs[ti].issues = move issues
+        }
+        .Gh { repo, act, answer, error } => {
+            s.busy = ""
+            if error is .Some(e) { set_err(mut s, e); return }
+            if act is .CheckoutPr { .. } | .MergePr { .. } { reload_if_shown(mut s, repo) }
+            s.jobs.push(.GitHub { repo })
+            match act {
+                .CreatePr { .. } | .CreateIssue { .. } => say(mut s, "Created $answer", "Se creó $answer")
+                .CheckoutPr { number } => say(mut s, "Checked out #$number", "Checkout de #$number listo")
+                .ApprovePr { number } => say(mut s, "Approved #$number", "Aprobaste #$number")
+                .MergePr { number, .. } => say(mut s, "Merged #$number", "Merge de #$number listo")
+                .ReviewLine { number, .. } | .CommentIssue { number, .. } => say(mut s, "Commented on #$number", "Comentaste en #$number")
+            }
+        }
+        .Remote { repo, op, root, error } => {
+            s.busy = ""
+            let asked = !(op is .Fetch { asked } && !asked)
+            if error is .Some(e) {
+                if !asked { return }
+                // Pull can stop half way, on a conflict.
+                reload_if_shown(mut s, repo)
+                match e {
+                    .AuthRequired { prompt } => {
+                        s.input_secret = ""
+                        s.modal = .AskPass { prompt: prompt.clone(), retry: op.clone() }
+                    }
+                    _ => set_err(mut s, e)
+                }
+                return
+            }
+            reload_if_shown(mut s, repo)
+            match op {
+                .None => {}
+                .Fetch { asked } => if asked { say(mut s, "Fetch complete", "Fetch listo") }
+                .Pull { .. } => say(mut s, "Pull complete", "Pull listo")
+                .Push { force_with_lease, .. } => if force_with_lease { say(mut s, "Force push complete", "Force push listo") } else { say(mut s, "Push complete", "Push listo") }
+                .DeleteRemoteBranch { remote, branch } => say(mut s, "Deleted $remote/$branch", "Se borró $remote/$branch")
+                .Clone { .. } => {
+                    open_repo_tab(mut s, root, .Repo)
+                    say(mut s, "Cloned into $root", "Clonado en $root")
+                }
+            }
+        }
+    }
 }
 
 priv fn active_remote_and_branch(tab: RepoTabState) -> (str, str) {
-    let remote = if !tab.remotes.is_empty() { tab.remotes[0].name.clone() } else { "origin" }
-    let branch = if !tab.pending.branch_name.is_empty() && !tab.pending.detached {
-        tab.pending.branch_name.clone()
-    } else {
-        "HEAD"
+    let branch = tab.current_branch()
+    let remote = if tab.remotes.is_empty() { "origin" } else { tab.remotes[0].name.clone() }
+    for b in tab.branches {
+        if b.is_head && !b.is_remote {
+            for r in tab.remotes { if b.upstream.starts_with("${r.name}/") { remote = r.name.clone() } }
+        }
     }
     (remote, branch)
 }
 
-priv fn run_auth_retry(mut s: AppState, move retry: PendingAuthRetry, secret: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    if s.tabs.is_empty() && !(retry is .Clone { .. }) { return }
-    match retry {
-        .None => {}
-        .Clone { url, dest } => {
-            let res = try vein_core.clone_repo(url, dest, secret)
-            match res {
-                .Ok(root) => { open_repo_tab(mut s, root, .Repo); set_ok(mut s, "Cloned $root") }
-                .Err(e) => match e {
-                    .AuthRequired { prompt } => s.modal = .AskPass { prompt: prompt.clone(), retry: .Clone { url: url.clone(), dest: dest.clone() } }
-                    _ => set_err(mut s, e)
-                }
-            }
-        }
-        .Fetch => {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.git_fetch(repo, "", secret)) {
-                .Ok(_) => {
-                    let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    set_ok(mut s, "Fetch complete")
-                }
-                .Err(e) => match e {
-                    .AuthRequired { prompt } => s.modal = .AskPass { prompt: prompt.clone(), retry: .Fetch }
-                    _ => set_err(mut s, e)
-                }
-            }
-        }
-        .Pull { strategy } => {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.git_pull(repo, strategy, secret)) {
-                .Ok(_) => {
-                    let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    set_ok(mut s, "Pull complete")
-                }
-                .Err(e) => match e {
-                    .AuthRequired { prompt } => s.modal = .AskPass { prompt: prompt.clone(), retry: .Pull { strategy } }
-                    _ => set_err(mut s, e)
-                }
-            }
-        }
-        .Push { remote, branch, force_with_lease } => {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.git_push(repo, remote, branch, force_with_lease, secret)) {
-                .Ok(_) => {
-                    let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    set_ok(mut s, if force_with_lease { "Force push (--force-with-lease) complete" } else { "Push complete" })
-                }
-                .Err(e) => match e {
-                    .AuthRequired { prompt } => s.modal = .AskPass { prompt: prompt.clone(), retry: .Push { remote: remote.clone(), branch: branch.clone(), force_with_lease } }
-                    _ => set_err(mut s, e)
-                }
-            }
-        }
-        .DeleteRemoteBranch { remote, branch } => {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.delete_remote_branch(repo, remote, branch, secret)) {
-                .Ok(_) => {
-                    let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    set_ok(mut s, "Deleted remote branch $remote/$branch")
-                }
-                .Err(e) => match e {
-                    .AuthRequired { prompt } => s.modal = .AskPass { prompt: prompt.clone(), retry: .DeleteRemoteBranch { remote: remote.clone(), branch: branch.clone() } }
-                    _ => set_err(mut s, e)
-                }
-            }
-        }
+/// `origin/fix/x` as its remote and its Branch there.
+pub fn split_remote_branch(tab: RepoTabState, name: str) -> (str, str) {
+    for r in tab.remotes {
+        if name.starts_with("${r.name}/") { return (r.name.clone(), name[(r.name.len() + 1)..name.len()].clone()) }
     }
+    ("", name.clone())
 }
 
 priv fn toggle_selected_line(mut lines: Vec<u64>, idx: u64) {
-    let next: Vec<u64> = []
-    let removed = false
-    for existing in lines {
-        if existing == idx {
-            removed = true
-        } else {
-            next.push(existing)
-        }
-    }
-    if !removed {
-        next.push(idx)
-    }
-    lines = move next
+    if lines.contains(idx) { lines = [l for l in lines if l != idx] } else { lines.push(idx) }
 }
 
-priv fn current_active_branch(tab: RepoTabState) -> str {
-    if !tab.pending.branch_name.is_empty() && !tab.pending.detached {
-        tab.pending.branch_name.clone()
-    } else if !tab.branches.is_empty() {
-        tab.branches[0].name.clone()
-    } else {
-        "main"
-    }
+/// Scrolls the Graph just enough to show row `row`.
+priv fn show_graph_row(mut s: AppState, row: u64) {
+    let view_h = graph_view_h(s.win_h, s.split)
+    let y = row.to_f32() * GRAPH_ROW_H
+    let ti = s.active_tab
+    if y < s.tabs[ti].graph_y { s.tabs[ti].graph_y = y }
+    if y + GRAPH_ROW_H > s.tabs[ti].graph_y + view_h { s.tabs[ti].graph_y = y + GRAPH_ROW_H - view_h }
 }
 
-/// Dispatches a Command Palette action identically to clicking/dragging in the UI.
+priv fn select_commit(mut s: AppState, idx: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let ti = s.active_tab
+    if idx >= s.tabs[ti].commits.len() { return }
+    s.tabs[ti].selected_commit_idx = .Some(idx)
+    s.tabs[ti].right_mode = .CommitDetails
+    s.tabs[ti].blame_active = false
+    load_diff(mut s)
+}
+
+/// Keeps the caret of the description on screen.
+priv fn show_caret(mut tab: RepoTabState) {
+    let rows = tab.commit_editor.rows()
+    let (row, _) = tab.commit_editor.place(rows, tab.commit_editor.caret)
+    let r = row.to_f32()
+    let top = tab.editor_top
+    if r < top { top = r }
+    if r + 1.0 > top + EDITOR_ROWS.to_f32() { top = r + 1.0 - EDITOR_ROWS.to_f32() }
+    tab.editor_top = std.num.clamp(top, 0.0, std.num.max(rows.len().to_f32() - EDITOR_ROWS.to_f32(), 0.0))
+}
+
+/// Summary and description as one message.
+pub fn commit_message(tab: RepoTabState) -> str {
+    let body = tab.commit_editor.text.trim()
+    let summary = tab.summary.trim()
+    if body.is_empty() { summary.clone() } else if summary.is_empty() { body.clone() } else { "$summary\n\n$body" }
+}
+
+/// Runs an action of the Command Palette or of a shortcut, the same as its button.
 priv fn dispatch_command(mut s: AppState, id: vein_core.CommandId, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
     s.modal = .None
     s.palette_query = ""
+    // These work without a repository.
     match id {
-        .OpenRepo => s.modal = .OpenPath
-        .CloneRepo => s.modal = .CloneRepo
-        .CloseTab => if !s.tabs.is_empty() { on(mut s, .CloseTab { idx: s.active_tab }, mut cmds) }
+        .OpenRepo => { on(mut s, .OpenFolderPicker, mut cmds); return }
+        .CloneRepo => { on(mut s, .OpenModal { modal: .CloneRepo }, mut cmds); return }
+        .ToggleBgFetch => { on(mut s, .ToggleBgFetch, mut cmds); return }
+        .ToggleDiffMode => {
+            on(mut s, .SetDiffMode { mode: if s.config.diff_mode == .Unified { .SideBySide } else { .Unified } }, mut cmds)
+            return
+        }
+        .SwitchLangEn => { on(mut s, .SetLocale { pref: .En }, mut cmds); return }
+        .SwitchLangEs => { on(mut s, .SetLocale { pref: .Es }, mut cmds); return }
+        .SwitchLangSystem => { on(mut s, .SetLocale { pref: .System }, mut cmds); return }
+        .OpenSettings => { s.modal = .Settings; return }
+        _ => {}
+    }
+    if s.tabs.is_empty() { return }
+    let ti = s.active_tab
+    let selected = ""
+    if s.tabs[ti].selected_commit_idx is .Some(ci) && ci < s.tabs[ti].commits.len() { selected = s.tabs[ti].commits[ci].oid.clone() }
+    match id {
+        .CloseTab => on(mut s, .CloseTab { idx: ti }, mut cmds)
         .OpenInTerminal => on(mut s, .OpenInTerminal, mut cmds)
         .Fetch => on(mut s, .FetchNow, mut cmds)
         .Pull => on(mut s, .PullRequest, mut cmds)
         .Push => on(mut s, .PushNow, mut cmds)
         .ForcePushWithLease => on(mut s, .RequestForcePush, mut cmds)
-        .ToggleBgFetch => on(mut s, .ToggleBgFetch, mut cmds)
-        .CreateBranch => { s.input_name = ""; s.modal = .CreateBranch }
-        .CheckoutBranch => if !s.tabs.is_empty() {
-            let b = current_active_branch(s.tabs[s.active_tab])
-            on(mut s, .CheckoutBranch { name: b }, mut cmds)
+        .CreateBranch => on(mut s, .OpenModal { modal: .CreateBranch }, mut cmds)
+        .CheckoutBranch => on(mut s, .OpenModal { modal: .PickBranch { action: .Checkout } }, mut cmds)
+        .MergeBranch => on(mut s, .OpenModal { modal: .PickBranch { action: .Merge } }, mut cmds)
+        .RebaseOntoBranch => on(mut s, .OpenModal { modal: .PickBranch { action: .RebaseOnto } }, mut cmds)
+        .DeleteLocalBranch => on(mut s, .OpenModal { modal: .PickBranch { action: .Delete } }, mut cmds)
+        .DeleteRemoteBranch => on(mut s, .OpenModal { modal: .PickBranch { action: .DeleteRemote } }, mut cmds)
+        .RenameBranch => {
+            let b = s.tabs[ti].current_branch()
+            if !b.is_empty() { on(mut s, .OpenModal { modal: .RenameBranch { old_name: b } }, mut cmds) }
         }
-        .RenameBranch => if !s.tabs.is_empty() {
-            let b = current_active_branch(s.tabs[s.active_tab])
-            s.input_name = b.clone()
-            s.modal = .RenameBranch { old_name: b }
-        }
-        .DeleteLocalBranch => if !s.tabs.is_empty() {
-            let b = current_active_branch(s.tabs[s.active_tab])
-            on(mut s, .DeleteLocalBranch { name: b, force: false }, mut cmds)
-        }
-        .DeleteRemoteBranch => if !s.tabs.is_empty() {
-            let (r, b) = active_remote_and_branch(s.tabs[s.active_tab])
-            on(mut s, .RequestDeleteRemoteBranch { remote: r, branch: b }, mut cmds)
-        }
-        .MergeBranch => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            let src = if s.tabs[ti].branches.len() > 1 { s.tabs[ti].branches[1].name.clone() } else { current_active_branch(s.tabs[ti]) }
-            s.modal = .BranchDrop { menu: BranchDropMenu { source_branch: src, target_branch: current_active_branch(s.tabs[ti]) } }
-        }
-        .RebaseOntoBranch => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            let onto = if s.tabs[ti].branches.len() > 1 { s.tabs[ti].branches[1].name.clone() } else { "main" }
+        .InteractiveRebase => {
+            // From the selected commit on, or the last ten.
+            let n = s.tabs[ti].commits.len()
+            let first = false
+            if s.tabs[ti].selected_commit_idx is .Some(ci) && ci < n { first = s.tabs[ti].commits[ci].parents.is_empty() }
+            let onto = if !selected.is_empty() && !first { "$selected~1" } else if selected.is_empty() && n > 10 { "HEAD~10" } else { "--root" }
             on(mut s, .StartInteractiveRebase { onto }, mut cmds)
         }
-        .InteractiveRebase => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            let onto = if s.tabs[ti].commits.len() > 1 { s.tabs[ti].commits[s.tabs[ti].commits.len() - 1].oid.clone() } else { "HEAD~1" }
-            on(mut s, .StartInteractiveRebase { onto }, mut cmds)
-        }
-        .CreateTag => { s.input_name = ""; s.input_body = ""; s.modal = .CreateTag }
+        .CreateTag => on(mut s, .OpenModal { modal: .CreateTag }, mut cmds)
         .StageAll => on(mut s, .StageAll, mut cmds)
         .UnstageAll => on(mut s, .UnstageAll, mut cmds)
         .Commit => on(mut s, .CommitSubmit, mut cmds)
@@ -292,91 +459,125 @@ priv fn dispatch_command(mut s: AppState, id: vein_core.CommandId, mut cmds: ui.
         .UndoLast => on(mut s, .UndoLast, mut cmds)
         .StashPush => on(mut s, .StashPush, mut cmds)
         .StashPop => on(mut s, .StashPop { reference: "" }, mut cmds)
-        .CherryPick => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if s.tabs[ti].selected_commit_idx is .Some(ci) && ci < s.tabs[ti].commits.len() {
-                let oid = s.tabs[ti].commits[ci].oid.clone()
-                on(mut s, .CherryPick { oid }, mut cmds)
-            }
-        }
-        .RevertCommit => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if s.tabs[ti].selected_commit_idx is .Some(ci) && ci < s.tabs[ti].commits.len() {
-                let oid = s.tabs[ti].commits[ci].oid.clone()
-                on(mut s, .RevertCommit { oid }, mut cmds)
-            }
-        }
-        .ResolveConflicts => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            for f in s.tabs[ti].pending.files {
-                if f.kind == .Conflicted {
-                    on(mut s, .OpenConflict { path: f.path.clone() }, mut cmds)
-                    return
-                }
-            }
-        }
-        .ToggleDiffMode => {
-            let next = if s.config.diff_mode == .Unified { vein_core.DiffMode.SideBySide } else { vein_core.DiffMode.Unified }
-            on(mut s, .SetDiffMode { mode: next }, mut cmds)
+        .CherryPick => if !selected.is_empty() { on(mut s, .CherryPick { oid: selected }, mut cmds) }
+        .RevertCommit => if !selected.is_empty() { on(mut s, .RevertCommit { oid: selected }, mut cmds) }
+        .ResolveConflicts => {
+            let path = ""
+            for f in s.tabs[ti].pending.files { if f.kind == .Conflicted && path.is_empty() { path = f.path.clone() } }
+            if path.is_empty() { say(mut s, "No conflicts", "No hay conflictos") } else { on(mut s, .OpenConflict { path }, mut cmds) }
         }
         .ToggleBlame => on(mut s, .ToggleBlame, mut cmds)
         .OpenGitHubPrs => on(mut s, .OpenGitHub { show_issues: false }, mut cmds)
         .OpenGitHubIssues => on(mut s, .OpenGitHub { show_issues: true }, mut cmds)
-        .CreatePr => { s.input_title = ""; s.input_body = ""; s.modal = .NewPr }
-        .CreateIssue => { s.input_title = ""; s.input_body = ""; s.modal = .NewIssue }
-        .BranchFromIssue => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if s.tabs[ti].selected_issue_idx < s.tabs[ti].issues.len() {
-                let iss = s.tabs[ti].issues[s.tabs[ti].selected_issue_idx]
-                on(mut s, .BranchFromIssue { number: iss.number, title: iss.title.clone() }, mut cmds)
-            }
+        .CreatePr => on(mut s, .OpenModal { modal: .NewPr }, mut cmds)
+        .CreateIssue => on(mut s, .OpenModal { modal: .NewIssue }, mut cmds)
+        .BranchFromIssue => {
+            let number = s.tabs[ti].selected_issue
+            let title = ""
+            for i in s.tabs[ti].issues { if i.number == number { title = i.title.clone() } }
+            if title.is_empty() { on(mut s, .OpenGitHub { show_issues: true }, mut cmds) } else { on(mut s, .BranchFromIssue { number, title }, mut cmds) }
         }
         .UpdateSubmodules => on(mut s, .UpdateSubmodules, mut cmds)
-        .AddWorktree => { s.input_path = ""; s.input_name = ""; s.modal = .AddWorktree }
+        .AddWorktree => on(mut s, .OpenModal { modal: .AddWorktree }, mut cmds)
         .LfsFetch => on(mut s, .LfsFetch, mut cmds)
         .LfsPull => on(mut s, .LfsPull, mut cmds)
-        .SwitchLangEn => on(mut s, .SetLocale { pref: .En }, mut cmds)
-        .SwitchLangEs => on(mut s, .SetLocale { pref: .Es }, mut cmds)
-        .SwitchLangSystem => on(mut s, .SetLocale { pref: .System }, mut cmds)
-        .OpenSettings => s.modal = .Settings
+        _ => {}
     }
 }
 
+/// The field that takes the keyboard when a dialog opens.
+priv fn first_field(m: Modal) -> str {
+    match m {
+        .CommandPalette | .PickBranch { .. } => "pal_input"
+        .OpenPath => "op_in"
+        .CloneRepo => "cl_url"
+        .CreateBranch | .RenameBranch { .. } => "nm_in"
+        .CreateTag => "tg_name"
+        .AskPass { .. } => "ap_in"
+        .AddWorktree => "wt_p"
+        .NewPr | .NewIssue => "tb_t"
+        .IssueComment { .. } | .PrLineComment { .. } => "bo_b"
+        _ => ""
+    }
+}
+
+pub fn modal_field_id(key: str) -> ui.Id { ui.key("vein_root").child("modal_backdrop").child("modal_card").child(key) }
+
+/// Edits the description, or moves in it. Clipboard work is left for the window loop.
+priv fn editor_key(mut s: AppState, key: ui.KeyIn, mods: ui.Mods) {
+    let ti = s.active_tab
+    let word = mods.cmd || mods.ctrl
+    match key {
+        .Enter => s.tabs[ti].commit_editor.replace("\n")
+        .Space => s.tabs[ti].commit_editor.replace(" ")
+        .Backspace => s.tabs[ti].commit_editor.erase(true)
+        .Delete => s.tabs[ti].commit_editor.erase(false)
+        .Left => s.tabs[ti].commit_editor.nav(0, mods.shift, word)
+        .Right => s.tabs[ti].commit_editor.nav(1, mods.shift, word)
+        .Up => s.tabs[ti].commit_editor.nav(2, mods.shift, false)
+        .Down => s.tabs[ti].commit_editor.nav(3, mods.shift, false)
+        .Home => s.tabs[ti].commit_editor.nav(4, mods.shift, false)
+        .End => s.tabs[ti].commit_editor.nav(5, mods.shift, false)
+        .Char { ch } => if word {
+            match ch {
+                'a' => {
+                    s.tabs[ti].commit_editor.anchor = 0
+                    s.tabs[ti].commit_editor.caret = s.tabs[ti].commit_editor.text.len()
+                }
+                'c' | 'x' => {
+                    let sel = s.tabs[ti].commit_editor.selected()
+                    if !sel.is_empty() {
+                        s.copy_req = .Some(move sel)
+                        if ch == 'x' { s.tabs[ti].commit_editor.replace("") }
+                    }
+                }
+                'v' => s.want_paste = true
+                'z' => if mods.shift { s.tabs[ti].commit_editor.redo_last() } else { s.tabs[ti].commit_editor.undo_last() }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    show_caret(mut s.tabs[ti])
+}
+
 pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    // Most messages are about the repository on screen.
+    let ti = s.active_tab
+    let open = !s.tabs.is_empty()
+    let repo = active_repo(s) ?? ""
+    let live = !repo.is_empty()
     match msg {
-        .Noop => {}
+        .Noop | .Tick => {}
         .OpenModal { modal } => {
+            s.input_name = if modal is .RenameBranch { old_name } { old_name.clone() } else { "" }
+            s.input_title = ""
+            s.input_body = ""
+            s.input_secret = ""
+            s.palette_query = ""
+            s.palette_idx = 0
+            let field = first_field(modal)
             s.modal = move modal
-            if s.modal is .CommandPalette { s.palette_query = "" }
+            if !field.is_empty() { cmds.focus(modal_field_id(field)) }
         }
         .CloseModal => {
-            // Clear any one-time secret when closing AskPass.
-            if s.modal is .AskPass { .. } { s.input_secret = "" }
+            s.input_secret = ""
             s.modal = .None
         }
-        .SelectTab { idx } => if idx < s.tabs.len() {
-            s.active_tab = idx
-            persist_cfg(mut s)
-        }
+        .SelectTab { idx } => if idx < s.tabs.len() { select_tab(mut s, idx) }
         .CloseTab { idx } => if idx < s.tabs.len() {
             let next: Vec<RepoTabState> = []
-            for i in 0..s.tabs.len() {
-                if i != idx { next.push(s.tabs[i].clone()) }
-            }
+            for i in 0..s.tabs.len() { if i != idx { next.push(s.tabs[i].clone()) } }
             s.tabs = move next
-            if s.tabs.is_empty() { s.active_tab = 0 }
-            else if s.active_tab >= s.tabs.len() { s.active_tab = s.tabs.len() - 1 }
-            persist_cfg(mut s)
+            let i = if s.active_tab > idx || s.active_tab >= s.tabs.len() { s.active_tab.saturating_sub(1) } else { s.active_tab }
+            if s.tabs.is_empty() { s.active_tab = 0; persist_cfg(mut s) } else { select_tab(mut s, i) }
         }
-        .OpenPathSubmit => {
-            let p = s.input_path.clone()
-            open_repo_tab(mut s, p, .Repo)
-        }
+        .OpenPathSubmit => { let p = s.input_path.clone(); open_repo_tab(mut s, p, .Repo) }
         .OpenFolderPicker => {
-            if pick_repository_folder() is .Some(p) {
-                open_repo_tab(mut s, p, .Repo)
+            if std.os.target() is .MacOs {
+                if pick_repository_folder() is .Some(p) { open_repo_tab(mut s, p, .Repo) }
             } else {
-                s.modal = .OpenPath
+                on(mut s, .OpenModal { modal: .OpenPath }, mut cmds)
             }
         }
         .OpenRecent { path } => open_repo_tab(mut s, path, .Repo)
@@ -384,856 +585,529 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sy
             let url = s.input_url.trim().clone()
             let dest = s.input_path.trim().clone()
             if !url.is_empty() && !dest.is_empty() {
-                run_auth_retry(mut s, .Clone { url, dest }, .None)
+                s.modal = .None
+                start_remote(mut s, .Clone { url, dest }, .None)
             }
         }
         .OpenSubmoduleTab { path } => open_repo_tab(mut s, path, .Submodule)
         .OpenWorktreeTab { path } => open_repo_tab(mut s, path, .Worktree)
-        .RefreshActive => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            match (try refresh_tab(mut s.tabs[ti], s.lfs_installed)) {
-                .Ok(_) => set_ok(mut s, "Refreshed")
-                .Err(e) => set_err(mut s, e)
-            }
+        .RefreshActive => reload(mut s)
+        .Poll => if live && s.running == 0 && s.jobs.is_empty() {
+            let path = if s.tabs[ti].right_mode == .PendingChanges { s.tabs[ti].selected_path.clone() } else { "" }
+            s.jobs.push(.Reload { repo, epoch: s.tabs[ti].epoch, path, staged: s.tabs[ti].selected_staged, untracked: is_untracked(s.tabs[ti], path) })
         }
-        .SetPaletteQuery { text } => s.palette_query = move text
+        .WindowChanged { h, focused } => {
+            s.win_h = h
+            // Someone may have used git elsewhere in the meantime.
+            if focused && !s.win_focused { on(mut s, .Poll, mut cmds) }
+            s.win_focused = focused
+        }
+        .ClearNotice => { s.notice = ""; s.error_notice = "" }
+        .ToggleGroup { key } => if s.toggled.contains(key) { s.toggled = [k.clone() for k in s.toggled if k != key] } else { s.toggled.push(key) }
+        .SetSplit { share } => s.split = std.num.clamp(share, 0.15, 0.8)
+        .SetPaletteQuery { text } => { s.palette_query = move text; s.palette_idx = 0 }
+        .PalettePick { by } => {
+            let n = palette_len(s)
+            let at = s.palette_idx.to_i64() + by
+            s.palette_idx = if n == 0 || at < 0 { 0 } else { std.num.min(at.to_u64(), n - 1) }
+        }
+        .PaletteRun => if palette_msg(s, s.palette_idx) is .Some(m) { on(mut s, m, mut cmds) }
         .SetInputPath { text } => s.input_path = move text
         .SetInputUrl { text } => s.input_url = move text
         .SetInputName { text } => s.input_name = move text
         .SetInputTitle { text } => s.input_title = move text
         .SetInputBody { text } => s.input_body = move text
-        .SetInputSecret { text } => s.input_secret = move text
-        .SetBranchFilter { text } => if !s.tabs.is_empty() { s.tabs[s.active_tab].branch_filter = move text }
+        .TypeSecret { text } => s.input_secret.push(text)
+        .PasteSecret => { s.want_paste = true; s.paste_secret = true }
+        .EraseSecret => s.input_secret = s.input_secret[0..vein_core.prev_char(s.input_secret, s.input_secret.len())].clone()
+        .SetBranchFilter { text } => if open { s.tabs[ti].branch_filter = move text }
         .TogglePullRemember => s.pull_remember = !s.pull_remember
-        .SelectCommit { idx } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if idx < s.tabs[ti].commits.len() {
-                s.tabs[ti].selected_commit_idx = .Some(idx)
-                s.tabs[ti].right_mode = .CommitDetails
-                s.tabs[ti].blame_active = false
-                if !s.mock_mode {
-                    let repo = s.tabs[ti].tab.path.clone()
-                    let oid = s.tabs[ti].commits[idx].oid.clone()
-                    s.tabs[ti].current_diffs = vein_core.commit_diff(repo, oid) catch { _ => [] }
-                    sync_diff_buffer(mut s.tabs[ti])
+        // ---- Selecting ----
+        .SelectCommit { idx } => if open { select_commit(mut s, idx) }
+        .RevealCommit { oid } => if open {
+            for i in 0..s.tabs[ti].commits.len() {
+                if s.tabs[ti].commits[i].oid == oid {
+                    select_commit(mut s, i)
+                    show_graph_row(mut s, i + 1)
+                    return
                 }
             }
         }
-        .SelectFile { idx, staged } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if idx < s.tabs[ti].pending.files.len() {
-                s.tabs[ti].selected_file_idx = .Some(idx)
-                s.tabs[ti].selected_file_staged = staged
-                s.tabs[ti].right_mode = .PendingChanges
-                s.tabs[ti].blame_active = false
-                if !s.mock_mode {
-                    let f = s.tabs[ti].pending.files[idx]
-                    let repo = s.tabs[ti].tab.path.clone()
-                    s.tabs[ti].current_diffs = vein_core.working_diff(repo, f.path, staged, f.kind == .Untracked) catch { _ => [] }
-                    sync_diff_buffer(mut s.tabs[ti])
-                }
-            }
+        .MoveCommit { by } => if open {
+            // Row 0 is Pending Changes.
+            let row = if s.tabs[ti].right_mode == .CommitDetails && s.tabs[ti].selected_commit_idx is .Some(ci) { ci + 1 } else { 0 }
+            let to = std.num.clamp(row.to_i64() + by, 0, s.tabs[ti].commits.len().to_i64()).to_u64()
+            if to == 0 { on(mut s, .SelectPending, mut cmds) } else { select_commit(mut s, to - 1) }
+            show_graph_row(mut s, to)
         }
+        .SelectPending => if open {
+            s.tabs[ti].right_mode = .PendingChanges
+            s.tabs[ti].blame_active = false
+            load_diff(mut s)
+        }
+        .SelectFile { path, staged } => if open {
+            s.tabs[ti].selected_path = move path
+            s.tabs[ti].selected_staged = staged
+            s.tabs[ti].right_mode = .PendingChanges
+            s.tabs[ti].blame_active = false
+            load_diff(mut s)
+        }
+        .SelectDiff { idx } => if open && idx < s.tabs[ti].current_diffs.len() {
+            s.tabs[ti].diff_idx = idx
+            s.tabs[ti].diff_y = 0.0
+            s.tabs[ti].diff_x = 0.0
+            s.tabs[ti].blame_active = false
+            lay_out_diff(mut s.tabs[ti], s.config.diff_mode)
+        }
+        .SetRightMode { mode } => if open { s.tabs[ti].right_mode = mode; load_diff(mut s) }
         .SetDiffMode { mode } => {
             s.config.diff_mode = mode
+            for i in 0..s.tabs.len() {
+                s.tabs[i].diff_y = 0.0
+                s.tabs[i].blame_active = false
+                lay_out_diff(mut s.tabs[i], mode)
+            }
             persist_cfg(mut s)
         }
-        .ToggleBlame => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            let next = !s.tabs[ti].blame_active
-            s.tabs[ti].blame_active = next
-            if next && !s.mock_mode && !s.tabs[ti].current_diffs.is_empty() {
-                let path = s.tabs[ti].current_diffs[0].new_path.clone()
-                let repo = s.tabs[ti].tab.path.clone()
-                s.tabs[ti].blame_lines = vein_core.git_blame(repo, path, "") catch { _ => [] }
-            }
-        }
-        .SetRightMode { mode } => if !s.tabs.is_empty() { s.tabs[s.active_tab].right_mode = mode }
-        .StageFile { path } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if !s.mock_mode {
-                let repo = s.tabs[ti].tab.path.clone()
-                match (try vein_core.stage_file(repo, path)) {
-                    .Ok(_) => {
-                        s.tabs[ti].undo.push(.UnstageFile { path: path.clone() })
-                        let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    }
-                    .Err(e) => set_err(mut s, e)
+        .ToggleBlame => if open {
+            s.tabs[ti].blame_active = !s.tabs[ti].blame_active
+            s.tabs[ti].diff_y = 0.0
+            if s.tabs[ti].blame_active && live && s.tabs[ti].shown_diff() is .Some(fd) {
+                let path = fd.new_path.clone()
+                let rev = if s.tabs[ti].right_mode == .CommitDetails && s.tabs[ti].selected_commit_idx is .Some(ci) { s.tabs[ti].commits[ci].oid.clone() } else { "" }
+                match (try vein_core.git_blame(repo, path, rev)) {
+                    .Ok(lines) => s.tabs[ti].blame_lines = lines
+                    .Err(e) => { s.tabs[ti].blame_active = false; set_err(mut s, e) }
                 }
             }
         }
-        .UnstageFile { path } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if !s.mock_mode {
-                let repo = s.tabs[ti].tab.path.clone()
-                match (try vein_core.unstage_file(repo, path)) {
-                    .Ok(_) => {
-                        s.tabs[ti].undo.push(.StageFile { path: path.clone() })
-                        let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    }
-                    .Err(e) => set_err(mut s, e)
-                }
-            }
+        // ---- Staging ----
+        .StageFile { path } => if live { after_undoable(mut s, try vein_core.stage_file(repo, path), .UnstageFile { path }, "", "") }
+        .UnstageFile { path } => if live { after_undoable(mut s, try vein_core.unstage_file(repo, path), .StageFile { path }, "", "") }
+        .StageAll => if live { after(mut s, try vein_core.stage_all(repo), "", "") }
+        .UnstageAll => if live { after(mut s, try vein_core.unstage_all(repo), "", "") }
+        .StageHunk { hunk_idx } => if live && s.tabs[ti].shown_diff() is .Some(fd) { after(mut s, try vein_core.stage_hunk(repo, fd, hunk_idx), "", "") }
+        .UnstageHunk { hunk_idx } => if live && s.tabs[ti].shown_diff() is .Some(fd) { after(mut s, try vein_core.unstage_hunk(repo, fd, hunk_idx), "", "") }
+        .StageSelectedLines { hunk_idx } => if live && s.tabs[ti].shown_diff() is .Some(fd) {
+            after(mut s, try vein_core.stage_lines(repo, fd, hunk_idx, s.tabs[ti].diff_lines), "", "")
         }
-        .StageAll => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.stage_all(repo)) {
-                .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed) }
-                .Err(e) => set_err(mut s, e)
-            }
+        .UnstageSelectedLines { hunk_idx } => if live && s.tabs[ti].shown_diff() is .Some(fd) {
+            after(mut s, try vein_core.unstage_lines(repo, fd, hunk_idx, s.tabs[ti].diff_lines), "", "")
         }
-        .UnstageAll => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.unstage_all(repo)) {
-                .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed) }
-                .Err(e) => set_err(mut s, e)
-            }
+        .DiscardPart { hunk_idx } => if live && s.tabs[ti].shown_diff() is .Some(fd) {
+            if fd.is_new && !s.tabs[ti].selected_staged { on(mut s, .DiscardFile { path: fd.new_path.clone() }, mut cmds); return }
+            let lines: Vec<u64> = if s.tabs[ti].diff_hunk == hunk_idx { s.tabs[ti].diff_lines.clone() } else { [] }
+            discarded(mut s, try vein_core.discard_part(repo, fd, hunk_idx, lines))
         }
-        .StageHunk { hunk_idx } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            if !s.tabs[ti].current_diffs.is_empty() {
-                let repo = s.tabs[ti].tab.path.clone()
-                let fd = s.tabs[ti].current_diffs[0]
-                match (try vein_core.stage_hunk(repo, fd, hunk_idx)) {
-                    .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed) }
-                    .Err(e) => set_err(mut s, e)
-                }
-            }
-        }
-        .UnstageHunk { hunk_idx } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            if !s.tabs[ti].current_diffs.is_empty() {
-                let repo = s.tabs[ti].tab.path.clone()
-                let fd = s.tabs[ti].current_diffs[0]
-                match (try vein_core.unstage_hunk(repo, fd, hunk_idx)) {
-                    .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed) }
-                    .Err(e) => set_err(mut s, e)
-                }
-            }
-        }
-        .ToggleDiffLineSelect { hunk_idx, line_idx } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if s.tabs[ti].selected_diff_hunk != hunk_idx {
-                s.tabs[ti].selected_diff_hunk = hunk_idx
-                s.tabs[ti].selected_diff_lines = [line_idx]
+        .ToggleDiffLineSelect { hunk_idx, line_idx } => if open {
+            if s.tabs[ti].diff_hunk != hunk_idx {
+                s.tabs[ti].diff_hunk = hunk_idx
+                s.tabs[ti].diff_lines = [line_idx]
             } else {
-                toggle_selected_line(mut s.tabs[ti].selected_diff_lines, line_idx)
+                toggle_selected_line(mut s.tabs[ti].diff_lines, line_idx)
             }
         }
-        .StageSelectedLines { hunk_idx } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            if !s.tabs[ti].current_diffs.is_empty() && !s.tabs[ti].selected_diff_lines.is_empty() {
-                let repo = s.tabs[ti].tab.path.clone()
-                let fd = s.tabs[ti].current_diffs[0]
-                let lines = s.tabs[ti].selected_diff_lines.clone()
-                match (try vein_core.stage_lines(repo, fd, hunk_idx, lines)) {
-                    .Ok(_) => {
-                        s.tabs[ti].selected_diff_lines = []
-                        let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    }
-                    .Err(e) => set_err(mut s, e)
-                }
-            }
+        // ---- Writing the commit ----
+        .SetSummary { text } => if open { s.tabs[ti].summary = move text }
+        .FocusDescription => cmds.focus(editor_id())
+        .EditorFocus { on } => if open {
+            s.tabs[ti].editor_focused = on
+            if !on { s.tabs[ti].commit_composing = "" }
         }
-        .UnstageSelectedLines { hunk_idx } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            if !s.tabs[ti].current_diffs.is_empty() && !s.tabs[ti].selected_diff_lines.is_empty() {
-                let repo = s.tabs[ti].tab.path.clone()
-                let fd = s.tabs[ti].current_diffs[0]
-                let lines = s.tabs[ti].selected_diff_lines.clone()
-                match (try vein_core.unstage_lines(repo, fd, hunk_idx, lines)) {
-                    .Ok(_) => {
-                        s.tabs[ti].selected_diff_lines = []
-                        let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    }
-                    .Err(e) => set_err(mut s, e)
-                }
-            }
-        }
-        // Multi-line commit editor & diff buffer input (all 4 prototype faults fixed!)
-        .EditorInsert { text } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
+        .CopyText { text } => s.copy_req = .Some(move text)
+        .EditorInsert { text } | .EditorPaste { text } => if open {
             s.tabs[ti].commit_composing = ""
             s.tabs[ti].commit_editor.replace(text)
+            show_caret(mut s.tabs[ti])
         }
-        .EditorPaste { text } => if !s.tabs.is_empty() {
-            s.tabs[s.active_tab].commit_editor.replace(text)
-        }
-        .EditorCompose { text } => if !s.tabs.is_empty() {
-            s.tabs[s.active_tab].commit_composing = move text
-        }
-        .EditorPress { row, rel_x, cell_adv, shift, clicks } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            s.tabs[ti].editor_focused = true
-            s.tabs[ti].diff_focused = false
+        .EditorCompose { text } => if open { s.tabs[ti].commit_composing = move text }
+        .EditorPress { row, rel_x, cell_adv, shift, clicks } => if open {
             s.tabs[ti].pointer_down = true
             let rows = s.tabs[ti].commit_editor.rows()
             let at = s.tabs[ti].commit_editor.at_pixel(rows, row, rel_x, cell_adv)
-            if clicks > 1 { s.tabs[ti].commit_editor.pick(at, clicks) }
-            else { s.tabs[ti].commit_editor.move_to(at, shift) }
+            if clicks > 1 { s.tabs[ti].commit_editor.pick(at, clicks) } else { s.tabs[ti].commit_editor.move_to(at, shift) }
         }
-        .EditorDrag { row, rel_x, cell_adv } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
+        .EditorDrag { row, rel_x, cell_adv } => if open {
             let rows = s.tabs[ti].commit_editor.rows()
             let at = s.tabs[ti].commit_editor.at_pixel(rows, row, rel_x, cell_adv)
             s.tabs[ti].commit_editor.move_to(at, true)
+            show_caret(mut s.tabs[ti])
         }
-        .EditorKey { key, mods } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            match key {
-                .Enter => s.tabs[ti].commit_editor.replace("\n")
-                .Space => s.tabs[ti].commit_editor.replace(" ")
-                .Backspace => s.tabs[ti].commit_editor.erase(true)
-                .Delete => s.tabs[ti].commit_editor.erase(false)
-                .Left => s.tabs[ti].commit_editor.nav(0, mods.shift, mods.cmd || mods.ctrl)
-                .Right => s.tabs[ti].commit_editor.nav(1, mods.shift, mods.cmd || mods.ctrl)
-                .Up => s.tabs[ti].commit_editor.nav(2, mods.shift, false)
-                .Down => s.tabs[ti].commit_editor.nav(3, mods.shift, false)
-                .Home => s.tabs[ti].commit_editor.nav(4, mods.shift, false)
-                .End => s.tabs[ti].commit_editor.nav(5, mods.shift, false)
-                .Char { ch } => {
-                    if mods.cmd || mods.ctrl {
-                        if ch == 97u32 { // 'a'
-                            let len = s.tabs[ti].commit_editor.text.len()
-                            s.tabs[ti].commit_editor.anchor = 0
-                            s.tabs[ti].commit_editor.caret = len
-                        } else if ch == 99u32 { // 'c'
-                            let sel = s.tabs[ti].commit_editor.selected()
-                            if !sel.is_empty() { s.copy_req = .Some(move sel) }
-                        } else if ch == 120u32 { // 'x'
-                            let sel = s.tabs[ti].commit_editor.selected()
-                            if !sel.is_empty() { s.copy_req = .Some(move sel) }
-                            s.tabs[ti].commit_editor.replace("")
-                        } else if ch == 118u32 { // 'v'
-                            s.want_paste = true
-                        } else if ch == 122u32 { // 'z'
-                            if mods.shift { s.tabs[ti].commit_editor.redo_last() }
-                            else { s.tabs[ti].commit_editor.undo_last() }
-                        }
-                    }
-                }
-                _ => {}
+        .EditorKey { key, mods } => if open { editor_key(mut s, key, mods) }
+        .EditorScroll { dy } => if open {
+            let rows = s.tabs[ti].commit_editor.rows().len().to_f32()
+            s.tabs[ti].editor_top = clamp_scroll(s.tabs[ti].editor_top + dy / EDITOR_ROW_H, rows, EDITOR_ROWS.to_f32())
+        }
+        // ---- Reading the diff ----
+        .DiffPress { y, rel_x, cell_adv, shift, clicks, right } => if open && s.tabs[ti].diff_idx < s.tabs[ti].current_diffs.len() {
+            if s.config.diff_mode == .SideBySide && right != s.tabs[ti].diff_right {
+                s.tabs[ti].diff_right = right
+                let text = rows_text(s.tabs[ti].current_diffs[s.tabs[ti].diff_idx], s.tabs[ti].diff_rows, .SideBySide, right)
+                s.tabs[ti].diff_buffer.set_text(text)
             }
-        }
-        .DiffPress { row, rel_x, cell_adv, shift, clicks } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            s.tabs[ti].diff_focused = true
-            s.tabs[ti].editor_focused = false
             s.tabs[ti].pointer_down = true
+            let row = row_at(s.tabs[ti].diff_rows, y + s.tabs[ti].diff_y)
             let rows = s.tabs[ti].diff_buffer.rows()
-            let at = s.tabs[ti].diff_buffer.at_pixel(rows, row, rel_x, cell_adv)
-            if clicks > 1 { s.tabs[ti].diff_buffer.pick(at, clicks) }
-            else { s.tabs[ti].diff_buffer.move_to(at, shift) }
+            let at = s.tabs[ti].diff_buffer.at_pixel(rows, row, rel_x + s.tabs[ti].diff_x, cell_adv)
+            if clicks > 1 { s.tabs[ti].diff_buffer.pick(at, clicks) } else { s.tabs[ti].diff_buffer.move_to(at, shift) }
         }
-        .DiffDrag { row, rel_x, cell_adv, y, pane_h } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
+        .DiffDrag { y, rel_x, cell_adv } => if open && !s.tabs[ti].diff_rows.is_empty() {
+            let view_h = diff_view_h(s.win_h, s.split)
+            let past = vein_core.drag_scroll_step(y, view_h, DIFF_ROW_H) * DIFF_ROW_H
+            s.tabs[ti].diff_y = clamp_scroll(s.tabs[ti].diff_y + past, rows_height(s.tabs[ti].diff_rows), view_h)
+            let row = row_at(s.tabs[ti].diff_rows, std.num.clamp(y, 0.0, view_h) + s.tabs[ti].diff_y)
             let rows = s.tabs[ti].diff_buffer.rows()
-            // Drag-past-edge auto-scroll (fixes prototype fault #3).
-            let step = vein_core.drag_scroll_step(y, pane_h, DIFF_ROW_H)
-            if step != 0.0 {
-                s.tabs[ti].diff_scroll.apply_delta(step, 0.0, rows.len(), 16, 1200.0)
-            }
-            let at = s.tabs[ti].diff_buffer.at_pixel(rows, row, rel_x, cell_adv)
+            let at = s.tabs[ti].diff_buffer.at_pixel(rows, row, rel_x + s.tabs[ti].diff_x, cell_adv)
             s.tabs[ti].diff_buffer.move_to(at, true)
         }
-        .DiffScroll { dx, dy_rows } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            let total = s.tabs[ti].diff_buffer.rows().len()
-            // Fractional accumulator preserves slow trackpad deltas (fixes prototype fault #1).
-            s.tabs[ti].diff_scroll.apply_delta(dy_rows, dx, total, 16, 1200.0)
+        .DiffScroll { dx, dy, max_x } => if open {
+            let h = if s.tabs[ti].blame_active { s.tabs[ti].blame_lines.len().to_f32() * DIFF_ROW_H } else { rows_height(s.tabs[ti].diff_rows) }
+            s.tabs[ti].diff_y = clamp_scroll(s.tabs[ti].diff_y + dy, h, diff_view_h(s.win_h, s.split))
+            s.tabs[ti].diff_x = std.num.clamp(s.tabs[ti].diff_x + dx, 0.0, std.num.max(max_x, 0.0))
         }
-        .DiffKey { key, mods } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            match key {
-                .Left => s.tabs[ti].diff_buffer.nav(0, mods.shift, mods.cmd || mods.ctrl)
-                .Right => s.tabs[ti].diff_buffer.nav(1, mods.shift, mods.cmd || mods.ctrl)
-                .Up => s.tabs[ti].diff_buffer.nav(2, mods.shift, false)
-                .Down => s.tabs[ti].diff_buffer.nav(3, mods.shift, false)
-                .Home => s.tabs[ti].diff_buffer.nav(4, mods.shift, false)
-                .End => s.tabs[ti].diff_buffer.nav(5, mods.shift, false)
-                .PageUp => s.tabs[ti].diff_scroll.apply_delta(-16.0, 0.0, s.tabs[ti].diff_buffer.rows().len(), 16, 1200.0)
-                .PageDown => s.tabs[ti].diff_scroll.apply_delta(16.0, 0.0, s.tabs[ti].diff_buffer.rows().len(), 16, 1200.0)
-                .Char { ch } => {
-                    if mods.cmd || mods.ctrl {
-                        if ch == 97u32 {
-                            let len = s.tabs[ti].diff_buffer.text.len()
-                            s.tabs[ti].diff_buffer.anchor = 0
-                            s.tabs[ti].diff_buffer.caret = len
-                        } else if ch == 99u32 {
-                            let sel = s.tabs[ti].diff_buffer.selected()
-                            if !sel.is_empty() { s.copy_req = .Some(move sel) }
-                        }
-                    }
+        .DiffKey { key, mods } => if open {
+            let view_h = diff_view_h(s.win_h, s.split)
+            let by: f32 = match key {
+                .Up => -DIFF_ROW_H
+                .Down => DIFF_ROW_H
+                .PageUp => DIFF_ROW_H - view_h
+                .PageDown => view_h - DIFF_ROW_H
+                .Home => -1.0e9
+                .End => 1.0e9
+                _ => 0.0
+            }
+            if by != 0.0 { on(mut s, .DiffScroll { dx: 0.0, dy: by, max_x: s.tabs[ti].diff_x }, mut cmds) }
+            if (mods.cmd || mods.ctrl) && key is .Char { ch } {
+                if ch == 'a' {
+                    s.tabs[ti].diff_buffer.anchor = 0
+                    s.tabs[ti].diff_buffer.caret = s.tabs[ti].diff_buffer.text.len()
+                } else if ch == 'c' {
+                    let sel = s.tabs[ti].diff_buffer.selected()
+                    if !sel.is_empty() { s.copy_req = .Some(move sel) }
                 }
-                _ => {}
             }
         }
-        .GraphScroll { dy_rows } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            s.tabs[ti].graph_scroll.apply_delta(dy_rows, 0.0, s.tabs[ti].commits.len(), 18, 0.0)
+        .GraphScroll { dy } => if open {
+            s.tabs[ti].graph_y = clamp_scroll(s.tabs[ti].graph_y + dy, s.tabs[ti].graph_rows.len().to_f32() * GRAPH_ROW_H, graph_view_h(s.win_h, s.split))
         }
-        .PointerRelease => if !s.tabs.is_empty() {
-            s.tabs[s.active_tab].pointer_down = false
-        }
-        // Commit, Amend, Discard (Snapshot + Undo, NO confirmation dialog!)
-        .ToggleAmend => if !s.tabs.is_empty() {
-            let ti = s.active_tab
+        .PointerRelease => if open { s.tabs[ti].pointer_down = false }
+        // ---- Commit, discard and Undo ----
+        .ToggleAmend => if open {
             s.tabs[ti].amend = !s.tabs[ti].amend
-            if s.tabs[ti].amend && s.tabs[ti].commit_editor.text.trim().is_empty() && !s.tabs[ti].commits.is_empty() {
-                s.tabs[ti].commit_editor.set_text(s.tabs[ti].commits[0].subject.clone())
+            if s.tabs[ti].amend && commit_message(s.tabs[ti]).is_empty() {
+                for c in s.tabs[ti].commits {
+                    if c.oid == s.tabs[ti].pending.head_oid {
+                        s.tabs[ti].summary = c.subject.clone()
+                        s.tabs[ti].commit_editor.set_text(c.body)
+                    }
+                }
             }
         }
-        .CommitSubmit => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            let msg_text = s.tabs[ti].commit_editor.text.trim().clone()
-            if msg_text.is_empty() { return }
-            if s.mock_mode {
-                s.tabs[ti].commit_editor.set_text("")
-                s.tabs[ti].amend = false
-                set_ok(mut s, "Committed (mock)")
-                return
-            }
-            let repo = s.tabs[ti].tab.path.clone()
-            let prev = s.tabs[ti].pending.head_oid.clone()
+        .CommitSubmit => if open {
+            let text = commit_message(s.tabs[ti])
+            if text.is_empty() { say(mut s, "Write a summary first", "Escribe primero un resumen"); return }
             let amend = s.tabs[ti].amend
-            match (try vein_core.git_commit(repo, msg_text, amend)) {
-                .Ok(_) => {
-                    if !prev.is_empty() {
-                        s.tabs[ti].undo.push(.ResetSoft { prev_head: prev, label: "commit" })
-                    }
-                    s.tabs[ti].commit_editor.set_text("")
-                    s.tabs[ti].amend = false
-                    let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    set_ok(mut s, if amend { "Amended commit" } else { "Committed" })
-                }
-                .Err(e) => set_err(mut s, e)
+            if live {
+                let prev = s.tabs[ti].pending.head_oid.clone()
+                if (try vein_core.git_commit(repo, text, amend)) is .Err(e) { set_err(mut s, e); return }
+                if !prev.is_empty() { s.tabs[ti].undo.push(.ResetSoft { prev_head: prev, new_head: vein_core.head_oid(repo) }) }
+                reload(mut s)
+            }
+            s.tabs[ti].summary = ""
+            s.tabs[ti].commit_editor.set_text("")
+            s.tabs[ti].editor_top = 0.0
+            s.tabs[ti].amend = false
+            if amend { say(mut s, "Amended the last commit", "Amend del último commit listo") } else { say(mut s, "Committed", "Commit creado") }
+        }
+        .DiscardFile { path } => if live {
+            discarded(mut s, try vein_core.discard_with_snapshot(repo, "Discard $path", [path]))
+        } else if open {
+            discarded(mut s, .Ok(.RestoreSnapshot { snapshot: vein_core.Snapshot { id: "mock", created_at: 0, label: path, paths: [], dir: "" } }))
+        }
+        .DiscardAll => if live {
+            discarded(mut s, try vein_core.discard_with_snapshot(repo, "Discard Pending Changes", []))
+        } else if open {
+            discarded(mut s, .Ok(.RestoreSnapshot { snapshot: vein_core.Snapshot { id: "mock", created_at: 0, label: "all", paths: [], dir: "" } }))
+        }
+        .UndoLast => if open && s.tabs[ti].undo.can_undo() {
+            if live {
+                let r = try s.tabs[ti].undo.pop_and_apply(repo)
+                reload(mut s)
+                if r is .Err(e) { set_err(mut s, e); return }
+            } else {
+                let _ = (try s.tabs[ti].undo.items.pop()).ok()
+            }
+            say(mut s, "Undone", "Deshecho")
+        }
+        // ---- Branches, tags, stashes ----
+        .ClickBranch { name, oid } => if open {
+            let now = std.perf.now_ns()
+            if s.last_click == name && now - s.last_click_ns < 400_000_000 {
+                s.last_click = ""
+                on(mut s, .CheckoutBranch { name }, mut cmds)
+            } else {
+                s.last_click = move name
+                s.last_click_ns = now
+                on(mut s, .RevealCommit { oid }, mut cmds)
             }
         }
-        .DiscardFile { path } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if s.mock_mode {
-                s.tabs[ti].undo.push(.RestoreSnapshot { snapshot: vein_core.Snapshot { id: "mock", created_at: 0, label: path.clone(), paths: [path], dir: "" } })
-                set_ok(mut s, vein_core.tr(s.locale, .SnapshotTakenNotice))
-                return
-            }
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.discard_with_snapshot(repo, "Discard $path", [path])) {
-                .Ok(act) => {
-                    s.tabs[ti].undo.push(move act)
-                    let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    set_ok(mut s, vein_core.tr(s.locale, .SnapshotTakenNotice))
-                }
-                .Err(e) => set_err(mut s, e)
-            }
+        .BranchDragOver { source, target } => if open {
+            s.tabs[ti].drag_source = move source
+            s.tabs[ti].drag_target = move target
         }
-        .DiscardAll => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if s.mock_mode {
-                s.tabs[ti].undo.push(.RestoreSnapshot { snapshot: vein_core.Snapshot { id: "mock-all", created_at: 0, label: "all", paths: [], dir: "" } })
-                set_ok(mut s, vein_core.tr(s.locale, .SnapshotTakenNotice))
-                return
-            }
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.discard_with_snapshot(repo, "Discard Pending Changes", [])) {
-                .Ok(act) => {
-                    s.tabs[ti].undo.push(move act)
-                    let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    set_ok(mut s, vein_core.tr(s.locale, .SnapshotTakenNotice))
-                }
-                .Err(e) => set_err(mut s, e)
-            }
+        .BranchDropOn { source, target } => if open {
+            s.tabs[ti].drag_source = ""
+            s.tabs[ti].drag_target = ""
+            // Dropping only opens the menu; it never acts by itself.
+            if !target.is_empty() && source != target { s.modal = .BranchDrop { menu: BranchDropMenu { source_branch: source, target_branch: target } } }
         }
-        .UndoLast => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if s.mock_mode {
-                if s.tabs[ti].undo.can_undo() {
-                    let _ = (try s.tabs[ti].undo.items.pop()).ok()
-                    set_ok(mut s, vein_core.tr(s.locale, .SnapshotRestoredNotice))
-                }
-                return
-            }
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try s.tabs[ti].undo.pop_and_apply(repo)) {
-                .Ok(opt) => if opt is .Some(_) {
-                    let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    set_ok(mut s, "Undo applied")
-                }
-                .Err(e) => set_err(mut s, e)
-            }
-        }
-        // Dragging a Branch onto another ALWAYS opens the menu and never acts directly.
-        .BranchDragStart { name } => if !s.tabs.is_empty() {
-            s.tabs[s.active_tab].drag_source_branch = .Some(move name)
-        }
-        .BranchDropOn { target } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if s.tabs[ti].drag_source_branch is .Some(src) && src != target {
-                s.modal = .BranchDrop { menu: BranchDropMenu { source_branch: src.clone(), target_branch: target } }
-            }
-            s.tabs[ti].drag_source_branch = .None
-        }
-        .CheckoutBranch { name } => if !s.tabs.is_empty() {
+        .CheckoutBranch { name } => if open {
             s.modal = .None
-            if !s.mock_mode {
-                let ti = s.active_tab
-                let repo = s.tabs[ti].tab.path.clone()
-                match (try vein_core.checkout_branch(repo, name)) {
-                    .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Checked out $name") }
-                    .Err(e) => set_err(mut s, e)
-                }
-            }
+            if live { after(mut s, try vein_core.checkout_branch(repo, name), "Checked out $name", "Checkout de $name listo") }
         }
-        .CreateBranchSubmit => if !s.tabs.is_empty() {
+        .CreateBranchSubmit => if open {
             let name = s.input_name.trim().clone()
+            if name.is_empty() { return }
             s.modal = .None
-            if !name.is_empty() && !s.mock_mode {
-                let ti = s.active_tab
-                let repo = s.tabs[ti].tab.path.clone()
-                match (try vein_core.create_branch(repo, name, "", true)) {
-                    .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Created branch $name") }
-                    .Err(e) => set_err(mut s, e)
-                }
-            }
+            if live { after(mut s, try vein_core.create_branch(repo, name, "", true), "Created Branch $name", "Se creó el Branch $name") }
         }
-        .RenameBranchSubmit { old_name } => if !s.tabs.is_empty() {
-            let new_name = s.input_name.trim().clone()
-            s.modal = .None
-            if !new_name.is_empty() && !s.mock_mode {
-                let ti = s.active_tab
-                let repo = s.tabs[ti].tab.path.clone()
-                match (try vein_core.rename_branch(repo, old_name, new_name)) {
-                    .Ok(_) => {
-                        s.tabs[ti].undo.push(.RenameBranchBack { from_name: new_name.clone(), to_name: old_name })
-                        let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                        set_ok(mut s, "Renamed branch to $new_name")
-                    }
-                    .Err(e) => set_err(mut s, e)
-                }
-            }
-        }
-        .DeleteLocalBranch { name, force } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            let saved_oid = ""
-            for b in s.tabs[ti].branches {
-                if !b.is_remote && b.name == name { saved_oid = b.target_oid.clone() }
-            }
-            match (try vein_core.delete_local_branch(repo, name, force)) {
-                .Ok(_) => {
-                    if !saved_oid.is_empty() { s.tabs[ti].undo.push(.RecreateBranch { name: name.clone(), oid: saved_oid }) }
-                    let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    set_ok(mut s, "Deleted local branch $name")
-                }
-                .Err(e) => set_err(mut s, e)
-            }
-        }
-        .RequestDeleteRemoteBranch { remote, branch } => {
-            s.modal = .ConfirmRemote { action: .DeleteRemoteBranch { remote, branch } }
-        }
-        .MergeBranch { branch } => if !s.tabs.is_empty() {
-            s.modal = .None
-            if !s.mock_mode {
-                let ti = s.active_tab
-                let repo = s.tabs[ti].tab.path.clone()
-                match (try vein_core.git_merge(repo, branch)) {
-                    .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Merged $branch") }
-                    .Err(e) => {
-                        let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                        set_err(mut s, e)
-                    }
-                }
-            }
-        }
-        .MergeAbort => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            let _ = try vein_core.git_merge_abort(repo)
-            let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-        }
-        .CreateTagSubmit => if !s.tabs.is_empty() {
+        .RenameBranchSubmit { old_name } => if open {
             let name = s.input_name.trim().clone()
-            let body = s.input_body.clone()
+            if name.is_empty() { return }
             s.modal = .None
-            if !name.is_empty() && !s.mock_mode {
-                let ti = s.active_tab
-                let repo = s.tabs[ti].tab.path.clone()
-                match (try vein_core.create_tag(repo, name, "", body)) {
-                    .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Created tag $name") }
-                    .Err(e) => set_err(mut s, e)
-                }
+            if live && name != old_name {
+                after_undoable(mut s, try vein_core.rename_branch(repo, old_name, name), .RenameBranchBack { from_name: name.clone(), to_name: old_name }, "Renamed to $name", "Ahora se llama $name")
             }
         }
-        .DeleteTag { name } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            let saved = ""
-            for t in s.tabs[ti].tags { if t.name == name { saved = t.target_oid.clone() } }
-            match (try vein_core.delete_tag(repo, name)) {
-                .Ok(_) => {
-                    if !saved.is_empty() { s.tabs[ti].undo.push(.RestoreTag { name: name.clone(), oid: saved }) }
-                    let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                }
-                .Err(e) => set_err(mut s, e)
-            }
+        .DeleteLocalBranch { name, force } => if live {
+            s.modal = .None
+            let oid = ""
+            for b in s.tabs[ti].branches { if !b.is_remote && b.name == name { oid = b.target_oid.clone() } }
+            // Undo brings it back, so git's question about unmerged commits is not needed.
+            after_undoable(mut s, try vein_core.delete_local_branch(repo, name, force), .RecreateBranch { name: name.clone(), oid }, "Deleted Branch $name", "Se borró el Branch $name")
         }
-        .StashPush => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.stash_push(repo, "Vein stash", true)) {
-                .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Stashed Pending Changes") }
-                .Err(e) => set_err(mut s, e)
-            }
+        .RequestDeleteRemoteBranch { remote, branch } => s.modal = .ConfirmRemote { action: .DeleteRemoteBranch { remote, branch } }
+        .MergeBranch { branch } => if open {
+            s.modal = .None
+            if live { after(mut s, try vein_core.git_merge(repo, branch), "Merged $branch", "Merge de $branch listo") }
         }
-        .StashPop { reference } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            let _ = try vein_core.stash_pop(repo, reference)
-            let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
+        .MergeInto { source, target } => if open {
+            s.modal = .None
+            if live && be_on(mut s, repo, target) { after(mut s, try vein_core.git_merge(repo, source), "Merged $source into $target", "Merge de $source en $target listo") }
         }
-        .StashApply { reference } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            let _ = try vein_core.stash_apply(repo, reference)
-            let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
+        .RebaseOnto { source, target } => if open {
+            s.modal = .None
+            if live && be_on(mut s, repo, source) { on(mut s, .StartInteractiveRebase { onto: target }, mut cmds) }
         }
-        .StashDrop { reference } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            let _ = try vein_core.stash_drop(repo, reference)
-            let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
+        .MergeAbort => if live { after(mut s, try vein_core.git_merge_abort(repo), "Merge aborted", "Merge abortado") }
+        .CreateTagSubmit => if open {
+            let name = s.input_name.trim().clone()
+            if name.is_empty() { return }
+            s.modal = .None
+            let at = ""
+            if s.tabs[ti].right_mode == .CommitDetails && s.tabs[ti].selected_commit_idx is .Some(ci) { at = s.tabs[ti].commits[ci].oid.clone() }
+            if live { after(mut s, try vein_core.create_tag(repo, name, at, s.input_body), "Created tag $name", "Se creó el tag $name") }
         }
-        .CherryPick { oid } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.cherry_pick(repo, oid)) {
-                .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Cherry-picked $oid") }
-                .Err(e) => set_err(mut s, e)
-            }
+        .DeleteTag { name } => if live {
+            s.modal = .None
+            let oid = ""
+            for t in s.tabs[ti].tags { if t.name == name { oid = t.target_oid.clone() } }
+            after_undoable(mut s, try vein_core.delete_tag(repo, name), .RestoreTag { name: name.clone(), oid }, "Deleted tag $name", "Se borró el tag $name")
         }
-        .RevertCommit { oid } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.revert_commit(repo, oid)) {
-                .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Reverted $oid") }
-                .Err(e) => set_err(mut s, e)
-            }
-        }
-        // Remote operations
-        .FetchNow => if !s.tabs.is_empty() && !s.mock_mode {
-            s.tabs[s.active_tab].last_fetch_ns = std.perf.now_ns()
-            run_auth_retry(mut s, .Fetch, .None)
+        .StashPush => if live { after(mut s, try vein_core.stash_push(repo, "", true), "Stashed Pending Changes", "Stash de Pending Changes listo") }
+        .StashPop { reference } => if live {
+            s.modal = .None
+            after(mut s, try vein_core.stash_pop(repo, reference), "Popped the stash", "Stash pop listo") }
+        .StashApply { reference } => if live {
+            s.modal = .None
+            after(mut s, try vein_core.stash_apply(repo, reference), "Applied the stash", "Stash apply listo") }
+        .StashDrop { reference } => if live {
+            s.modal = .None
+            after(mut s, try vein_core.stash_drop(repo, reference), "Dropped the stash", "Stash drop listo") }
+        .CherryPick { oid } => if live { after(mut s, try vein_core.cherry_pick(repo, oid), "Cherry-picked", "Cherry-pick listo") }
+        .RevertCommit { oid } => if live { after(mut s, try vein_core.revert_commit(repo, oid), "Reverted", "Revert listo") }
+        // ---- Remotes ----
+        .FetchNow => if live {
+            s.tabs[ti].last_fetch_ns = std.perf.now_ns()
+            start_remote(mut s, .Fetch { asked: true }, .None)
         }
         .BackgroundTick { now_ns } => {
             s.last_tick_ns = now_ns
-            if s.config.bg_fetch_enabled && !s.tabs.is_empty() && !s.mock_mode {
-                let ti = s.active_tab
-                let interval_ns = s.config.bg_fetch_interval_secs * 1_000_000_000
-                if now_ns >= s.tabs[ti].last_fetch_ns + interval_ns {
+            // Only the active tab, and never a pull or a push nobody asked for.
+            if s.config.bg_fetch_enabled && live && s.busy.is_empty() && !s.tabs[ti].remotes.is_empty() {
+                if now_ns >= s.tabs[ti].last_fetch_ns + s.config.bg_fetch_interval_secs * 1_000_000_000 {
                     s.tabs[ti].last_fetch_ns = now_ns
-                    // Background fetch on active tab only; never unasked pull or push.
-                    let repo = s.tabs[ti].tab.path.clone()
-                    if (try vein_core.git_fetch(repo, "", .None)).ok() is .Some(_) {
-                        let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                    }
+                    start_remote(mut s, .Fetch { asked: false }, .None)
                 }
             }
         }
-        .PullRequest => if !s.tabs.is_empty() {
-            if s.mock_mode {
-                s.modal = .PullStrategy
-                return
-            }
-            let repo = s.tabs[s.active_tab].tab.path.clone()
-            let strat = vein_core.get_pull_strategy(repo)
-            if strat == .Unset {
-                s.modal = .PullStrategy
-            } else {
-                run_auth_retry(mut s, .Pull { strategy: strat }, .None)
-            }
+        .PullRequest => if open {
+            let strategy = if live { vein_core.get_pull_strategy(repo) } else { vein_core.PullStrategy.Unset }
+            if strategy == .Unset { s.modal = .PullStrategy } else { start_remote(mut s, .Pull { strategy }, .None) }
         }
-        .PullExecute { strategy } => if !s.tabs.is_empty() {
+        .PullExecute { strategy } => if open {
             s.modal = .None
-            if !s.mock_mode {
-                let repo = s.tabs[s.active_tab].tab.path.clone()
-                if s.pull_remember {
-                    let _ = try vein_core.set_pull_strategy(repo, strategy)
-                }
-                s.pull_remember = false
-                run_auth_retry(mut s, .Pull { strategy }, .None)
-            }
+            if live && s.pull_remember { let _ = try vein_core.set_pull_strategy(repo, strategy) }
+            s.pull_remember = false
+            start_remote(mut s, .Pull { strategy }, .None)
         }
-        .PushNow => if !s.tabs.is_empty() && !s.mock_mode {
-            let (remote, branch) = active_remote_and_branch(s.tabs[s.active_tab])
-            run_auth_retry(mut s, .Push { remote, branch, force_with_lease: false }, .None)
+        .PushNow => if open {
+            let (remote, branch) = active_remote_and_branch(s.tabs[ti])
+            if branch.is_empty() { say(mut s, "Check out a Branch to push it", "Haz checkout de un Branch para hacer push"); return }
+            start_remote(mut s, .Push { remote, branch, force_with_lease: false }, .None)
         }
-        .RequestForcePush => if !s.tabs.is_empty() {
-            let (remote, branch) = active_remote_and_branch(s.tabs[s.active_tab])
-            s.modal = .ConfirmRemote { action: .ForcePushWithLease { remote, branch } }
+        .RequestForcePush => if open {
+            let (remote, branch) = active_remote_and_branch(s.tabs[ti])
+            if !branch.is_empty() { s.modal = .ConfirmRemote { action: .ForcePushWithLease { remote, branch } } }
         }
         .ConfirmExecute => {
-            let act: Option<vein_core.ConfirmAction> = match move s.modal {
-                .ConfirmRemote { action } => .Some(move action)
-                _ => .None
-            }
-            s.modal = .None
-            if act is .Some(a) && !s.mock_mode {
-                match a {
-                    .ForcePushWithLease { remote, branch } => run_auth_retry(mut s, .Push { remote, branch, force_with_lease: true }, .None)
-                    .DeleteRemoteBranch { remote, branch } => run_auth_retry(mut s, .DeleteRemoteBranch { remote, branch }, .None)
-                    .MergePullRequest { number, method, .. } => if !s.tabs.is_empty() {
-                        let repo = s.tabs[s.active_tab].tab.path.clone()
-                        match (try vein_core.merge_pr(repo, number, method)) {
-                            .Ok(_) => set_ok(mut s, "Merged PR #$number")
-                            .Err(e) => set_err(mut s, e)
-                        }
-                    }
+            let was = std.mem.replace(mut s.modal, .None)
+            if was is .ConfirmRemote { action } {
+                match action {
+                    .ForcePushWithLease { remote, branch } => start_remote(mut s, .Push { remote, branch, force_with_lease: true }, .None)
+                    .DeleteRemoteBranch { remote, branch } => start_remote(mut s, .DeleteRemoteBranch { remote, branch }, .None)
+                    .MergePullRequest { number, method, .. } => start_gh(mut s, .MergePr { number, method })
                 }
             }
         }
         .AskPassSubmit => {
-            let sec = s.input_secret.clone()
-            s.input_secret = "" // Clear immediately so secret is never stored.
-            let retry: PendingAuthRetry = match move s.modal {
-                .AskPass { retry, .. } => move retry
-                _ => .None
-            }
-            s.modal = .None
-            if !sec.is_empty() && !s.mock_mode {
-                run_auth_retry(mut s, move retry, .Some(move sec))
-            }
+            // The secret leaves the state here and is never kept.
+            let secret = std.mem.replace(mut s.input_secret, "")
+            let was = std.mem.replace(mut s.modal, .None)
+            if !secret.is_empty() && was is .AskPass { retry, .. } { start_remote(mut s, retry, .Some(secret)) }
         }
         .ToggleBgFetch => {
             s.config.bg_fetch_enabled = !s.config.bg_fetch_enabled
             persist_cfg(mut s)
         }
-        // Interactive rebase
-        .StartInteractiveRebase { onto } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
+        // ---- Interactive rebase ----
+        .StartInteractiveRebase { onto } => if open {
             s.tabs[ti].rebase_onto = onto.clone()
-            if !s.mock_mode {
-                let repo = s.tabs[ti].tab.path.clone()
-                s.tabs[ti].rebase_items = vein_core.list_rebase_items(repo, onto) catch { _ => [] }
+            if live {
+                match (try vein_core.list_rebase_items(repo, onto)) {
+                    .Ok(items) => s.tabs[ti].rebase_items = items
+                    .Err(e) => { s.modal = .None; set_err(mut s, e); return }
+                }
             }
             s.modal = .InteractiveRebase
         }
-        .RebaseMoveUp { idx } => if !s.tabs.is_empty() && idx > 0 {
-            vein_core.move_rebase_item(mut s.tabs[s.active_tab].rebase_items, idx, idx - 1)
+        .RebaseMoveUp { idx } => if open && idx > 0 && idx < s.tabs[ti].rebase_items.len() { vein_core.move_rebase_item(mut s.tabs[ti].rebase_items, idx, idx - 1) }
+        .RebaseMoveDown { idx } => if open && idx + 1 < s.tabs[ti].rebase_items.len() { vein_core.move_rebase_item(mut s.tabs[ti].rebase_items, idx, idx + 1) }
+        .RebaseCycleAction { idx } => if open && idx < s.tabs[ti].rebase_items.len() {
+            s.tabs[ti].rebase_items[idx].action = vein_core.next_rebase_action(s.tabs[ti].rebase_items[idx].action)
         }
-        .RebaseMoveDown { idx } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if idx + 1 < s.tabs[ti].rebase_items.len() {
-                vein_core.move_rebase_item(mut s.tabs[ti].rebase_items, idx, idx + 1)
-            }
-        }
-        .RebaseCycleAction { idx } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if idx < s.tabs[ti].rebase_items.len() {
-                let next = vein_core.next_rebase_action(s.tabs[ti].rebase_items[idx].action)
-                s.tabs[ti].rebase_items[idx].action = next
-            }
-        }
-        .RebaseExecute => if !s.tabs.is_empty() {
+        .RebaseMessage { idx, text } => if open && idx < s.tabs[ti].rebase_items.len() { s.tabs[ti].rebase_items[idx].new_message = move text }
+        .RebaseExecute => if open {
             s.modal = .None
-            if !s.mock_mode {
-                let ti = s.active_tab
-                let repo = s.tabs[ti].tab.path.clone()
-                let onto = s.tabs[ti].rebase_onto.clone()
-                let items = s.tabs[ti].rebase_items.clone()
-                match (try vein_core.run_interactive_rebase(repo, onto, items)) {
-                    .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Interactive rebase complete") }
-                    .Err(e) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_err(mut s, e) }
-                }
-            }
+            if live { after(mut s, try vein_core.run_interactive_rebase(repo, s.tabs[ti].rebase_onto, s.tabs[ti].rebase_items), "Rebase complete", "Rebase listo") }
         }
-        .RebaseContinue => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            let _ = try vein_core.rebase_continue(repo)
-            let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-        }
-        .RebaseAbort => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            let _ = try vein_core.rebase_abort(repo)
-            let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-        }
-        .RebaseSkip => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            let _ = try vein_core.rebase_skip(repo)
-            let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-        }
-        // Three-pane conflict editor
-        .OpenConflict { path } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if !s.mock_mode {
-                let repo = s.tabs[ti].tab.path.clone()
+        .RebaseContinue => if live { after(mut s, try vein_core.rebase_continue(repo), "", "") }
+        .RebaseAbort => if live { after(mut s, try vein_core.rebase_abort(repo), "Rebase aborted", "Rebase abortado") }
+        .RebaseSkip => if live { after(mut s, try vein_core.rebase_skip(repo), "", "") }
+        // ---- Conflicts ----
+        .OpenConflict { path } => if open {
+            if live {
                 match (try vein_core.load_conflict(repo, path)) {
-                    .Ok(cf) => { s.tabs[ti].active_conflict = .Some(move cf); s.modal = .ConflictEditor }
-                    .Err(e) => set_err(mut s, e)
+                    .Ok(cf) => s.tabs[ti].active_conflict = .Some(move cf)
+                    .Err(e) => { set_err(mut s, e); return }
                 }
-            } else {
-                s.modal = .ConflictEditor
             }
+            s.modal = .ConflictEditor
         }
-        .ConflictChoose { hunk_id, choice } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if s.tabs[ti].active_conflict is .Some(cf0) {
-                let cf = cf0.clone()
-                vein_core.resolve_hunk(mut cf, hunk_id, choice, "")
-                s.tabs[ti].active_conflict = .Some(move cf)
+        .ConflictChoose { hunk_id, choice } => if open && s.tabs[ti].active_conflict is .Some(cf) {
+            let next = cf.clone()
+            vein_core.resolve_hunk(mut next, hunk_id, choice, "")
+            s.tabs[ti].active_conflict = .Some(move next)
+        }
+        .ConflictSaveResolved => if open && s.tabs[ti].active_conflict is .Some(cf) {
+            for h in cf.hunks {
+                if h.choice == .Unresolved { say(mut s, "Choose a side for every conflict first", "Elige antes un lado en cada conflicto"); return }
             }
+            s.modal = .None
+            if live { after(mut s, try vein_core.save_and_mark_resolved(repo, cf), "Conflict resolved and staged", "Conflicto resuelto y en stage") }
+            s.tabs[ti].active_conflict = .None
         }
-        .ConflictSaveResolved => if !s.tabs.is_empty() {
-            let ti = s.active_tab
-            if s.tabs[ti].active_conflict is .Some(cf) && !s.mock_mode {
-                let repo = s.tabs[ti].tab.path.clone()
-                match (try vein_core.save_and_mark_resolved(repo, cf)) {
-                    .Ok(_) => {
-                        s.tabs[ti].active_conflict = .None
-                        s.modal = .None
-                        let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                        set_ok(mut s, "Conflict resolved and staged")
-                    }
-                    .Err(e) => set_err(mut s, e)
-                }
-            } else {
-                s.modal = .None
-            }
-        }
-        // GitHub (gh CLI)
-        .OpenGitHub { show_issues } => if !s.tabs.is_empty() {
-            let ti = s.active_tab
+        // ---- GitHub ----
+        .OpenGitHub { show_issues } => if open {
             s.tabs[ti].gh_show_issues = show_issues
-            if !s.mock_mode {
-                s.tabs[ti].gh_status = vein_core.check_gh_status()
-                if s.tabs[ti].gh_status == .Ready {
-                    let repo = s.tabs[ti].tab.path.clone()
-                    s.tabs[ti].prs = vein_core.list_prs(repo) catch { _ => [] }
-                    s.tabs[ti].issues = vein_core.list_issues(repo) catch { _ => [] }
-                }
-            }
+            s.modal = .GitHubPanel
+            if live { s.jobs.push(.GitHub { repo }) }
+        }
+        .SelectPr { number } => if open {
+            s.tabs[ti].selected_pr = number
+            s.tabs[ti].gh_show_issues = false
             s.modal = .GitHubPanel
         }
-        .SelectPr { idx } => if !s.tabs.is_empty() { s.tabs[s.active_tab].selected_pr_idx = idx }
-        .SelectIssue { idx } => if !s.tabs.is_empty() { s.tabs[s.active_tab].selected_issue_idx = idx }
-        .CreatePrSubmit => if !s.tabs.is_empty() && !s.mock_mode {
-            let repo = s.tabs[s.active_tab].tab.path.clone()
-            match (try vein_core.create_pr(repo, s.input_title, s.input_body, "")) {
-                .Ok(url) => { s.modal = .GitHubPanel; set_ok(mut s, "Created PR: $url") }
-                .Err(e) => set_err(mut s, e)
-            }
+        .SelectIssue { number } => if open {
+            s.tabs[ti].selected_issue = number
+            s.tabs[ti].gh_show_issues = true
+            s.modal = .GitHubPanel
         }
-        .CheckoutPr { number } => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.checkout_pr(repo, number)) {
-                .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Checked out PR #$number") }
-                .Err(e) => set_err(mut s, e)
-            }
-        }
-        .ApprovePr { number } => if !s.tabs.is_empty() && !s.mock_mode {
-            let repo = s.tabs[s.active_tab].tab.path.clone()
-            match (try vein_core.approve_pr(repo, number, "Approved via Vein")) {
-                .Ok(_) => set_ok(mut s, "Approved PR #$number")
-                .Err(e) => set_err(mut s, e)
-            }
-        }
-        .PrLineReviewSubmit { number, path, line } => if !s.tabs.is_empty() && !s.mock_mode {
-            let repo = s.tabs[s.active_tab].tab.path.clone()
-            let body = s.input_body.clone()
-            match (try vein_core.add_pr_line_review(repo, number, path, line, body)) {
-                .Ok(_) => { s.modal = .GitHubPanel; set_ok(mut s, "Line review comment posted") }
-                .Err(e) => set_err(mut s, e)
-            }
-        }
-        .RequestMergePr { number, title, method } => {
-            s.modal = .ConfirmRemote { action: .MergePullRequest { number, title, method } }
-        }
-        .CreateIssueSubmit => if !s.tabs.is_empty() && !s.mock_mode {
-            let repo = s.tabs[s.active_tab].tab.path.clone()
-            match (try vein_core.create_issue(repo, s.input_title, s.input_body)) {
-                .Ok(url) => { s.modal = .GitHubPanel; set_ok(mut s, "Created issue: $url") }
-                .Err(e) => set_err(mut s, e)
-            }
-        }
-        .IssueCommentSubmit { number } => if !s.tabs.is_empty() && !s.mock_mode {
-            let repo = s.tabs[s.active_tab].tab.path.clone()
-            match (try vein_core.comment_issue(repo, number, s.input_body)) {
-                .Ok(_) => { s.modal = .GitHubPanel; set_ok(mut s, "Commented on issue #$number") }
-                .Err(e) => set_err(mut s, e)
-            }
-        }
-        .BranchFromIssue { number, title } => if !s.tabs.is_empty() {
-            let slug = vein_core.suggested_branch_for_issue(number, title)
-            if s.mock_mode {
-                set_ok(mut s, "Branch: $slug")
-                return
-            }
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.create_branch(repo, slug, "", true)) {
-                .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Created branch $slug") }
-                .Err(e) => set_err(mut s, e)
-            }
-        }
-        // Large repos
-        .UpdateSubmodules => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.update_submodule(repo, "")) {
-                .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "Submodules updated") }
-                .Err(e) => set_err(mut s, e)
-            }
-        }
-        .AddWorktreeSubmit => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            let wt_p = s.input_path.trim().clone()
-            let wt_b = s.input_name.trim().clone()
+        .CreatePrSubmit => if !s.input_title.trim().is_empty() {
             s.modal = .None
-            if !wt_p.is_empty() && !wt_b.is_empty() {
-                match (try vein_core.add_worktree(repo, wt_p, wt_b, true)) {
-                    .Ok(_) => {
-                        let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed)
-                        open_repo_tab(mut s, wt_p, .Worktree)
-                    }
-                    .Err(e) => set_err(mut s, e)
-                }
-            }
+            start_gh(mut s, .CreatePr { title: s.input_title.clone(), body: s.input_body.clone() })
         }
-        .LfsFetch => if !s.tabs.is_empty() && !s.mock_mode {
-            let repo = s.tabs[s.active_tab].tab.path.clone()
-            match (try vein_core.lfs_fetch(repo)) {
-                .Ok(_) => set_ok(mut s, "LFS fetch complete")
-                .Err(e) => set_err(mut s, e)
-            }
+        .CheckoutPr { number } => { s.modal = .None; start_gh(mut s, .CheckoutPr { number }) }
+        .ApprovePr { number } => { s.modal = .None; start_gh(mut s, .ApprovePr { number }) }
+        .PrLineReviewSubmit { number, path, line } => if !s.input_body.trim().is_empty() {
+            s.modal = .None
+            start_gh(mut s, .ReviewLine { number, path, line, body: s.input_body.clone() })
         }
-        .LfsPull => if !s.tabs.is_empty() && !s.mock_mode {
-            let ti = s.active_tab
-            let repo = s.tabs[ti].tab.path.clone()
-            match (try vein_core.lfs_pull(repo)) {
-                .Ok(_) => { let _ = try refresh_tab(mut s.tabs[ti], s.lfs_installed); set_ok(mut s, "LFS pull complete") }
-                .Err(e) => set_err(mut s, e)
-            }
+        .RequestMergePr { number, title, method } => s.modal = .ConfirmRemote { action: .MergePullRequest { number, title, method } }
+        .CreateIssueSubmit => if !s.input_title.trim().is_empty() {
+            s.modal = .None
+            start_gh(mut s, .CreateIssue { title: s.input_title.clone(), body: s.input_body.clone() })
         }
-        // Shell, settings, command palette
-        .OpenInTerminal => if !s.tabs.is_empty() && !s.mock_mode {
-            let dir = s.tabs[s.active_tab].tab.path.clone()
-            if open_in_terminal(dir) is .Err(msg) {
-                s.error_notice = msg
-            }
+        .IssueCommentSubmit { number } => if !s.input_body.trim().is_empty() {
+            s.modal = .None
+            start_gh(mut s, .CommentIssue { number, body: s.input_body.clone() })
         }
+        .BranchFromIssue { number, title } => if open {
+            s.modal = .None
+            let name = vein_core.suggested_branch_for_issue(number, title)
+            if live { after(mut s, try vein_core.create_branch(repo, name, "", true), "Created Branch $name", "Se creó el Branch $name") }
+        }
+        // ---- Large repositories ----
+        .UpdateSubmodules => if live { after(mut s, try vein_core.update_submodule(repo, ""), "Submodules updated", "Submodules al día") }
+        .AddWorktreeSubmit => if live {
+            let path = s.input_path.trim().clone()
+            let name = s.input_name.trim().clone()
+            if path.is_empty() || name.is_empty() { return }
+            s.modal = .None
+            let r = try vein_core.add_worktree(repo, path, name, true)
+            let ok = r is .Ok(_)
+            after(mut s, move r, "", "")
+            if ok { open_repo_tab(mut s, path, .Worktree) }
+        }
+        .LfsFetch => if live { after(mut s, try vein_core.lfs_fetch(repo), "LFS fetch complete", "LFS fetch listo") }
+        .LfsPull => if live { after(mut s, try vein_core.lfs_pull(repo), "LFS pull complete", "LFS pull listo") }
+        // ---- The rest ----
+        .OpenInTerminal => if live && open_in_terminal(repo) is .Err(e) { s.error_notice = e }
         .SetLocale { pref } => {
             s.config.locale = pref
-            s.locale = match pref {
-                .System => vein_core.detect_system_locale()
-                other => other
-            }
+            s.locale = if pref == .System { vein_core.detect_system_locale() } else { pref }
             persist_cfg(mut s)
         }
         .RunCommand { id } => dispatch_command(mut s, id, mut cmds)
+    }
+}
+
+/// Checks out `branch` unless it is the current one. False when git refused.
+priv fn be_on(mut s: AppState, repo: str, branch: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if s.tabs[s.active_tab].current_branch() == branch { return true }
+    if (try vein_core.checkout_branch(repo, branch)) is .Err(e) { set_err(mut s, e); return false }
+    reload(mut s)
+    true
+}
+
+/// Puts a discard on the Undo stack and says that it can be undone.
+priv fn discarded(mut s: AppState, move res: Result<vein_core.UndoAction, vein_core.VeinError>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match move res {
+        .Ok(act) => {
+            s.tabs[s.active_tab].undo.push(move act)
+            reload(mut s)
+            say(mut s, "Discarded. A Snapshot was kept: Undo brings it back", "Descartado. Quedó un Snapshot: Deshacer lo recupera")
+        }
+        .Err(e) => { reload(mut s); set_err(mut s, e) }
     }
 }

@@ -75,7 +75,25 @@ pub struct Branch {
 @derive(Eq)
 pub struct Tag {
     pub name: str,
+    /// The tag object of an annotated tag, or the commit of a light one.
     pub target_oid: str,
+    pub commit_oid: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefKind {
+    /// The Branch checked out now, or a detached HEAD.
+    Head,
+    Local,
+    Remote,
+    Tag,
+}
+
+/// A Branch or tag drawn beside its commit in the Graph.
+@derive(Eq)
+pub struct RefLabel {
+    pub name: str,
+    pub kind: RefKind,
 }
 
 @derive(Eq)
@@ -85,7 +103,7 @@ pub struct Remote {
     pub push_url: str,
 }
 
-/// Directed segment connecting commit rows across Lanes inside the Graph.
+/// One line between a row of the Graph and the next.
 @derive(Copy, Eq)
 pub struct GraphEdge {
     pub from_lane: u64,
@@ -95,20 +113,19 @@ pub struct GraphEdge {
     pub is_merge: bool,
 }
 
-/// Visual layout for one commit row inside the Graph.
+/// Layout of one row of the Graph.
 @derive(Eq)
 pub struct GraphRow {
-    pub commit_idx: u64,
     pub lane: u64,
     pub color_idx: u64,
+    /// On the line of first parents of HEAD.
     pub is_current: bool,
+    pub is_head: bool,
     pub is_merge: bool,
+    /// Lanes used by this row and all before it.
     pub max_lanes: u64,
-    pub active_lanes: Vec<u64>,
-    pub active_colors: Vec<u64>,
-    pub active_current: Vec<bool>,
-    pub top_edges: Vec<GraphEdge>,
-    pub bottom_edges: Vec<GraphEdge>,
+    /// Every line from this row to the next one.
+    pub links: Vec<GraphEdge>,
 }
 
 @derive(Copy, Eq, Show)
@@ -232,12 +249,14 @@ pub struct Snapshot {
 @derive(Eq)
 pub enum UndoAction {
     RestoreSnapshot { snapshot: Snapshot },
-    ResetSoft { prev_head: str, label: str },
+    ResetSoft { prev_head: str, new_head: str },
     RecreateBranch { name: str, oid: str },
     RenameBranchBack { from_name: str, to_name: str },
     UnstageFile { path: str },
     StageFile { path: str },
     RestoreTag { name: str, oid: str },
+    /// Puts back a part of a file that was discarded.
+    ReapplyPatch { patch: str, snapshot: Snapshot },
 }
 
 @derive(Eq)

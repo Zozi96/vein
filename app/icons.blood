@@ -1,0 +1,147 @@
+/// The icons of the mockup, drawn as strokes on a 16 by 16 grid so they look the same everywhere.
+namespace vein
+
+@derive(Copy, Eq)
+pub enum Icon {
+    Branch,
+    Fetch,
+    Pull,
+    Push,
+    Stash,
+    Undo,
+    Terminal,
+    Search,
+    Check,
+    Down,
+    Right,
+    Cloud,
+    Folder,
+    Tag,
+    PullRequest,
+    Issue,
+    Pending,
+    Close,
+    Plus,
+    Gear,
+    Dot,
+}
+
+priv fn at(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: x * k, y: y * k } }
+
+priv fn poly(mut c: ui.canvas.Ctx, k: f32, pts: [(f32, f32)], st: ui.canvas.StrokeStyle) {
+    for i in 1..pts.len() {
+        c.line(at(k, pts[i - 1].0, pts[i - 1].1), at(k, pts[i].0, pts[i].1), st)
+    }
+}
+
+priv fn circle(mut c: ui.canvas.Ctx, k: f32, x: f32, y: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.ring(at(k, x, y), r * k, 0.0, 6.2831853, 1.0, st)
+}
+
+/// A filled circle.
+pub fn disc(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
+    c.ring(ui.canvas.Pt { x, y }, r * 0.5, 0.0, 6.2831853, 1.0, ui.canvas.StrokeStyle { width: r, ink })
+}
+
+/// Draws `icon` in a square of `size` points. Its row or button carries the name, so it has none.
+pub fn draw_icon(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, hex: u32) {
+    let k = size / 16.0
+    let st = ui.canvas.StrokeStyle { width: 1.4 * k, ink: rgb(hex) }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        match icon {
+            .Branch => {
+                circle(mut c, k, 4.5, 3.5, 1.6, st)
+                circle(mut c, k, 4.5, 12.5, 1.6, st)
+                circle(mut c, k, 11.5, 5.5, 1.6, st)
+                poly(mut c, k, [(4.5, 5.1), (4.5, 10.9)], st)
+                c.cubic_bezier(at(k, 11.5, 7.1), at(k, 11.5, 9.7), at(k, 4.5, 8.7), at(k, 4.5, 10.9), st)
+            }
+            .Fetch => {
+                c.arc(at(k, 8.0, 8.0), 5.0 * k, 0.0, 5.49, st)
+                poly(mut c, k, [(13.0, 2.5), (13.0, 5.0), (10.5, 5.0)], st)
+            }
+            .Pull => {
+                poly(mut c, k, [(8.0, 2.5), (8.0, 10.5)], st)
+                poly(mut c, k, [(4.8, 7.5), (8.0, 10.7), (11.2, 7.5)], st)
+                poly(mut c, k, [(3.0, 13.5), (13.0, 13.5)], st)
+            }
+            .Push => {
+                poly(mut c, k, [(8.0, 11.0), (8.0, 3.0)], st)
+                poly(mut c, k, [(4.8, 6.0), (8.0, 2.8), (11.2, 6.0)], st)
+                poly(mut c, k, [(3.0, 13.5), (13.0, 13.5)], st)
+            }
+            .Stash => {
+                poly(mut c, k, [(2.5, 9.5), (5.5, 9.5), (6.5, 11.3), (9.5, 11.3), (10.5, 9.5), (13.5, 9.5)], st)
+                poly(mut c, k, [(4.0, 3.5), (12.0, 3.5), (13.5, 9.5), (13.5, 13.0), (2.5, 13.0), (2.5, 9.5), (4.0, 3.5)], st)
+            }
+            .Undo => {
+                poly(mut c, k, [(5.5, 3.0), (2.8, 5.7), (5.5, 8.4)], st)
+                poly(mut c, k, [(3.0, 5.7), (9.2, 5.7)], st)
+                c.arc(at(k, 9.2, 9.3), 3.6 * k, -1.5707963, 1.5707963, st)
+                poly(mut c, k, [(9.2, 12.9), (6.0, 12.9)], st)
+            }
+            .Terminal => {
+                poly(mut c, k, [(3.0, 4.5), (6.0, 8.0), (3.0, 11.5)], st)
+                poly(mut c, k, [(8.0, 11.5), (13.0, 11.5)], st)
+            }
+            .Search => {
+                circle(mut c, k, 7.0, 7.0, 4.0, st)
+                poly(mut c, k, [(10.0, 10.0), (13.2, 13.2)], st)
+            }
+            .Check => poly(mut c, k, [(3.5, 8.3), (6.5, 11.3), (12.5, 4.8)], ui.canvas.StrokeStyle { width: 1.9 * k, ..st })
+            .Down => poly(mut c, k, [(4.5, 6.5), (8.0, 10.0), (11.5, 6.5)], st)
+            .Right => poly(mut c, k, [(6.5, 4.5), (10.0, 8.0), (6.5, 11.5)], st)
+            .Cloud => {
+                poly(mut c, k, [(4.6, 12.0), (11.4, 12.0)], st)
+                c.arc(at(k, 11.3, 9.4), 2.6 * k, -1.45, 1.53, st)
+                c.arc(at(k, 7.8, 7.0), 3.8 * k, -3.0, -0.05, st)
+                c.arc(at(k, 4.6, 9.8), 2.2 * k, 1.5707963, 4.4, st)
+            }
+            .Folder => poly(mut c, k, [(2.5, 4.0), (6.5, 4.0), (7.8, 5.6), (13.5, 5.6), (13.5, 12.6), (2.5, 12.6), (2.5, 4.0)], st)
+            .Tag => {
+                poly(mut c, k, [(2.8, 2.8), (7.8, 2.8), (13.2, 8.2), (8.2, 13.2), (2.8, 7.8), (2.8, 2.8)], st)
+                circle(mut c, k, 5.6, 5.6, 0.8, st)
+            }
+            .PullRequest => {
+                circle(mut c, k, 4.5, 3.5, 1.6, st)
+                circle(mut c, k, 4.5, 12.5, 1.6, st)
+                circle(mut c, k, 11.5, 12.5, 1.6, st)
+                poly(mut c, k, [(4.5, 5.1), (4.5, 10.9)], st)
+                poly(mut c, k, [(11.5, 10.9), (11.5, 6.0)], st)
+                c.quad_bezier(at(k, 11.5, 6.0), at(k, 11.5, 4.0), at(k, 9.5, 4.0), st)
+                poly(mut c, k, [(9.5, 4.0), (8.0, 4.0)], st)
+            }
+            .Issue => {
+                circle(mut c, k, 8.0, 8.0, 5.2, st)
+                disc(mut c, 8.0 * k, 8.0 * k, 1.5 * k, rgb(hex))
+            }
+            .Pending => dashed_ring(mut c, 8.0 * k, 8.0 * k, 4.5 * k, st)
+            .Close => {
+                poly(mut c, k, [(4.5, 4.5), (11.5, 11.5)], st)
+                poly(mut c, k, [(11.5, 4.5), (4.5, 11.5)], st)
+            }
+            .Plus => {
+                poly(mut c, k, [(8.0, 3.5), (8.0, 12.5)], st)
+                poly(mut c, k, [(3.5, 8.0), (12.5, 8.0)], st)
+            }
+            .Gear => {
+                circle(mut c, k, 8.0, 8.0, 2.2, st)
+                for i in 0..8 {
+                    let a = i.to_f32() * 0.7853982
+                    let (x, y) = (std.f32.cos(a), std.f32.sin(a))
+                    c.line(at(k, 8.0 + x * 4.0, 8.0 + y * 4.0), at(k, 8.0 + x * 5.8, 8.0 + y * 5.8), st)
+                }
+            }
+            .Dot => disc(mut c, 8.0 * k, 8.0 * k, 4.5 * k, rgb(hex))
+        }
+    }
+    v.decorative()
+}
+
+/// The ring of Pending Changes: commits that don't exist yet.
+pub fn dashed_ring(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    for i in 0..6 {
+        let a = i.to_f32() * 1.0471976
+        c.arc(ui.canvas.Pt { x, y }, r, a, a + 0.6, st)
+    }
+}

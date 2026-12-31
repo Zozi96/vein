@@ -46,6 +46,16 @@ pub fn git_version_supported(major: u64, minor: u64) -> bool {
     false
 }
 
+/// An app opened from Finder gets a `PATH` without Homebrew, where `git-lfs` and `gh` live.
+pub fn path_with_homebrew(path: str) -> str {
+    let out = path.clone()
+    if !(std.os.target() is .MacOs) { return out }
+    for d in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        if !":$path:".contains(":$d:") { out.push(":$d") }
+    }
+    out
+}
+
 priv fn build_env_with_overrides(overrides: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
     let cur = std.sys.Env.vars()
     let out: Vec<str> = []
@@ -57,7 +67,7 @@ priv fn build_env_with_overrides(overrides: [(str, str)]) -> Vec<str> needs { st
             if k == ok { skip = true }
         }
         if !skip {
-            out.push("$k=$v")
+            out.push(if k == "PATH" { "PATH=${path_with_homebrew(v)}" } else { "$k=$v" })
         }
     }
     for j in 0..overrides.len() {
@@ -92,11 +102,7 @@ priv fn write_executable_temp(prefix: str, body: str) -> str needs { std.sys.Env
 }
 
 priv fn is_auth_stderr(err: str) -> bool {
-    let low = ""
-    for i in 0..err.len() {
-        let c = err.byte(i)
-        if c >= 'A' && c <= 'Z' { low.push_byte(c + 32) } else { low.push_byte(c) }
-    }
+    let low = std.text.ascii_lower_str(err)
     low.contains("authentication failed")
         || low.contains("could not read username")
         || low.contains("could not read password")
@@ -113,31 +119,45 @@ priv fn exit_code_of(status: std.sys.Exit) -> i32 {
     }
 }
 
-/// Runs `git` with `-C repo` (when non-empty) and optional env overrides.
-pub fn run_git_env(repo: str, args: [str], extra_env: [(str, str)]) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    let full_args: Vec<str> = []
+/// Commands that take as long as the network does. Vein runs them in the background.
+priv fn uses_network(args: [str]) -> bool {
+    if args.is_empty() { return false }
+    args[0] == "clone" || args[0] == "fetch" || args[0] == "pull" || args[0] == "push" || args[0] == "lfs" || args[0] == "submodule"
+}
+
+/// `git -C repo args`, with names outside ASCII written as they are instead of in octal.
+priv fn git_command(repo: str, args: [str], env_list: Vec<str>) -> std.sys.Command {
+    let full_args: Vec<str> = ["-c", "core.quotePath=false"]
     if !repo.is_empty() {
         full_args.push("-C")
         full_args.push(repo.clone())
     }
-    for a in args {
-        full_args.push(a.clone())
+    for a in args { full_args.push(a.clone()) }
+    std.sys.Command {
+        program: "git",
+        args: move full_args,
+        cwd: "",
+        env: .Some(env_list.clone()),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: if uses_network(args) { 3_600_000_000_000 } else { 60_000_000_000 },
     }
-    let merged: Vec<(str, str)> = [("GIT_TERMINAL_PROMPT", "0")]
+}
+
+/// The environment of every `git` run: no prompts, and messages Vein can read
+/// ("ahead 1", "authentication failed") in English whatever the system language is.
+pub fn git_env(extra_env: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let merged: Vec<(str, str)> = [("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C.UTF-8"), ("LANGUAGE", "en")]
     for pair in extra_env {
         let (k, v) = pair
         merged.push((k.clone(), v.clone()))
     }
-    let env_list = build_env_with_overrides(merged)
-    let cmd = std.sys.Command {
-        program: "git",
-        args: move full_args,
-        cwd: "",
-        env: .Some(move env_list),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 60_000_000_000,
-    }
+    build_env_with_overrides(merged)
+}
+
+/// Runs `git` with `-C repo` (when non-empty) and optional env overrides.
+pub fn run_git_env(repo: str, args: [str], extra_env: [(str, str)]) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let cmd = git_command(repo, args, git_env(extra_env))
     let out = std.sys.Process.run_status(cmd) catch { e =>
         if e.kind is .NotFound { fail .GitNotFound } else { fail .IoFailed { detail: "git exec: ${e.kind}" } }
     }
@@ -151,6 +171,30 @@ pub fn run_git_env(repo: str, args: [str], extra_env: [(str, str)]) -> std.sys.O
         fail .GitFailed { command: label, code, stderr: err_trim }
     }
     out
+}
+
+/// What one of the commands of `run_git_reads` printed; `out` is empty when it failed.
+@derive(Eq)
+pub struct GitRead {
+    pub ok: bool,
+    pub out: str,
+}
+
+/// Runs read-only `git` commands at the same time and answers their outputs in order.
+/// They never take the index lock, so they can't make a command of the user fail.
+pub fn run_git_reads(repo: str, reads: [Vec<str>]) -> Vec<GitRead> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let env_list = git_env([("GIT_OPTIONAL_LOCKS", "0")])
+    let cmds: Vec<std.sys.Command> = []
+    for r in reads { cmds.push(git_command(repo, r, env_list)) }
+    let outs = std.sys.run_batch(cmds, 8) catch { e =>
+        if e.kind is .NotFound { fail .GitNotFound } else { fail .IoFailed { detail: "git exec: ${e.kind}" } }
+    }
+    let answers: Vec<GitRead> = []
+    for o in outs {
+        let ok = exit_code_of(o.status) == 0
+        answers.push(GitRead { ok, out: if ok { o.stdout.clone() } else { "" } })
+    }
+    answers
 }
 
 /// Runs `git` with standard non-interactive env.
@@ -174,24 +218,7 @@ pub fn run_git_askpass(repo: str, args: [str], secret: Option<str>) -> std.sys.O
 
 /// Runs `git` sending `stdin_data` over a pipe (used for `git apply --cached` hunk/line patches).
 pub fn run_git_with_stdin(repo: str, args: [str], stdin_data: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    let full_args: Vec<str> = []
-    if !repo.is_empty() {
-        full_args.push("-C")
-        full_args.push(repo.clone())
-    }
-    for a in args {
-        full_args.push(a.clone())
-    }
-    let env_list = build_env_with_overrides([("GIT_TERMINAL_PROMPT", "0")])
-    let cmd = std.sys.Command {
-        program: "git",
-        args: move full_args,
-        cwd: "",
-        env: .Some(move env_list),
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 60_000_000_000,
-    }
+    let cmd = git_command(repo, args, git_env([]))
     let opts = std.sys.SpawnOptions.piped()
     let child = std.sys.spawn_io(cmd, opts) catch { e =>
         if e.kind is .NotFound { fail .GitNotFound } else { fail .IoFailed { detail: "git spawn_io: ${e.kind}" } }

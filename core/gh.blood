@@ -3,18 +3,25 @@
 namespace vein_core
 
 priv fn run_gh(repo: str, args: [str]) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    let cmd = std.sys.Command {
-        program: "gh",
-        args: args.to_vec(),
-        cwd: repo.clone(),
-        env: .None,
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 60_000_000_000,
+    let found: Option<std.sys.Output> = .None
+    // The second and third are for an app opened from Finder, whose `PATH` lacks Homebrew.
+    for program in ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
+        if found is .Some(_) { break }
+        let cmd = std.sys.Command {
+            program: program.clone(),
+            args: args.to_vec(),
+            cwd: repo.clone(),
+            env: .Some(git_env([])),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 60_000_000_000,
+        }
+        match (try std.sys.Process.run_status(cmd)) {
+            .Ok(o) => found = .Some(o)
+            .Err(e) => if !(e.kind is .NotFound) { fail .IoFailed { detail: "gh exec: ${e.kind}" } }
+        }
     }
-    let out = std.sys.Process.run_status(cmd) catch { e =>
-        if e.kind is .NotFound { fail .GhNotInstalled } else { fail .IoFailed { detail: "gh exec: ${e.kind}" } }
-    }
+    let .Some(out) = found else { fail .GhNotInstalled }
     let code = match out.status {
         .Code { code } => code.to_i32()
         .Signal { number } => -(number.to_i32())

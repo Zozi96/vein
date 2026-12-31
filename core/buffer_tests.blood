@@ -1,24 +1,5 @@
 namespace vein_core
 
-test "fractional scroll accumulates slow trackpad deltas downwards and upwards" {
-    let sc = ScrollState {}
-    // Four 0.3-row downward ticks should move top from 0 to 1, keeping 0.2 remainder.
-    sc.apply_delta(0.3, 0.0, 100, 10, 500.0)
-    assert sc.top == 0
-    sc.apply_delta(0.3, 0.0, 100, 10, 500.0)
-    assert sc.top == 0
-    sc.apply_delta(0.3, 0.0, 100, 10, 500.0)
-    assert sc.top == 0
-    sc.apply_delta(0.3, 0.0, 100, 10, 500.0)
-    assert sc.top == 1
-    assert sc.frac > 0.19 && sc.frac < 0.21
-    // Clamping to top and bottom works cleanly.
-    sc.apply_delta(-5.0, 0.0, 100, 10, 500.0)
-    assert sc.top == 0
-    sc.apply_delta(500.0, 0.0, 100, 10, 500.0)
-    assert sc.top == 90
-}
-
 test "wide CJK and emoji characters map clicks to exact UTF-8 byte offsets" {
     let s = "a漢b🚀c"
     assert char_display_width(decode_codepoint(s, 0)) == 1

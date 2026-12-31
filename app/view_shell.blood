@@ -1,147 +1,290 @@
-/// Top-level Vein shell: tab bar (repo/submodule/worktree), toolbar, welcome screen,
-/// 4-pane workspace (Branches left, Graph center-top, Diff center-bottom, Details/Pending Changes right),
-/// status banner, and modal overlay host.
+/// The window: tabs, toolbar and the panes of the repository, with dialogs and notices on top.
 namespace vein
 
+/// The keys of a shortcut written as "Cmd+Shift+F". `Cmd` is Ctrl on Linux.
+pub fn shortcut_keys(text: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    if text.is_empty() { return .None }
+    let mods = ui.Mods {}
+    let key: Option<ui.KeyIn> = .None
+    for part in text.split("+") {
+        match part {
+            "Cmd" => if std.os.target() is .MacOs { mods.cmd = true } else { mods.ctrl = true }
+            "Shift" => mods.shift = true
+            "Enter" => key = .Some(.Enter)
+            other => if other.len() == 1 {
+                let c = other.byte(0)
+                key = .Some(.Char { ch: (if c >= 'A' && c <= 'Z' { c + 32 } else { c }).to_u32() })
+            }
+        }
+    }
+    if key is .Some(k) { .Some((k, mods)) } else { .None }
+}
+
+/// A shortcut as the system writes it: ⇧⌘F, or Ctrl+Shift+F on Linux.
+pub fn shortcut_label(text: str) -> str {
+    if !(std.os.target() is .MacOs) { return text.replace("Cmd", "Ctrl") }
+    let shift = if text.contains("Shift+") { "⇧" } else { "" }
+    "$shift${text.replace("Shift+", "").replace("Cmd+", "⌘").replace("Enter", "↩")}"
+}
+
 pub fn draw(s: AppState, mut v: ui.View<Msg>) {
-    let root_st = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), color: .Some(rgb(COLOR_TEXT)), font: font_sans(12.0) })
-    let loc = s.locale
-
-    v.col("vein_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        // Global Command Palette shortcut (Cmd/Ctrl+K).
-        v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenModal { modal: .CommandPalette })
-        v.key(.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .OpenModal { modal: .CommandPalette })
-        v.key(.Escape, ui.Mods {}, .CloseModal)
-
-        draw_tab_bar(s, mut v)
-
-        if !s.error_notice.is_empty() {
-            let err_st = v.style(ui.Style { bg: .Some(rgb(0x471A10u32)), pad: ui.Insets.xy(12.0, 6.0), border_w: 1.0, border: .Some(rgb(COLOR_REMOVED)) })
-            v.row("err_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: err_st }) { mut v =>
-                let txt_st = v.style(ui.Style { color: .Some(rgb(COLOR_REMOVED)), font: font_sans(12.0) })
-                v.text("err_msg", s.error_notice, txt_st)
-            }
-        } else if !s.notice.is_empty() {
-            let ok_st = v.style(ui.Style { bg: .Some(rgb(0x10332Du32)), pad: ui.Insets.xy(12.0, 6.0), border_w: 1.0, border: .Some(rgb(COLOR_ADDED)) })
-            v.row("ok_banner", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: ok_st }) { mut v =>
-                let txt_st = v.style(ui.Style { color: .Some(rgb(COLOR_ADDED)), font: font_sans(12.0) })
-                v.text("ok_msg", s.notice, txt_st)
-                if !s.tabs.is_empty() && s.tabs[s.active_tab].undo.can_undo() {
-                    let b_st = v.style(btn_secondary_style())
-                    v.button_styled("banner_undo", vein_core.tr(loc, .BtnUndo), b_st, .UndoLast)
+    let root_st = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), color: .Some(rgb(COLOR_TEXT)), font: font_sans(13.0) })
+    // A stack, so notices and dialogs lie over the content and never move it.
+    v.stack("vein_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        if s.modal is .None {
+            let _ = shortcut_binds(s, mut v)
+        }
+        v.col("content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_tab_bar(s, mut v)
+            if s.tabs.is_empty() {
+                draw_welcome(s, mut v)
+            } else {
+                let tab = s.tabs[s.active_tab]
+                draw_toolbar(s, tab, mut v)
+                v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_sidebar(s, tab, mut v)
+                    v.col("center_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        draw_graph_pane(s, tab, mut v)
+                        draw_split(s, mut v)
+                        draw_diff_pane(s, tab, mut v)
+                    }
+                    draw_right_pane(s, tab, mut v)
                 }
             }
         }
-
-        if s.tabs.is_empty() {
-            draw_welcome(s, mut v)
-        } else {
-            draw_toolbar(s, mut v)
-            let tab = s.tabs[s.active_tab]
-            v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
-                draw_sidebar(s, tab, mut v)
-                v.col("center_col", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
-                    draw_graph_pane(s, tab, mut v)
-                    draw_diff_pane(s, tab, mut v)
-                }
-                draw_right_pane(s, tab, mut v)
-            }
-        }
-
+        draw_notice(s, mut v)
         draw_modal_overlay(s, mut v)
     }
 }
 
-priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
-    let loc = s.locale
-    let bar_st = v.style(ui.Style { bg: .Some(rgb(COLOR_SURFACE)), pad: ui.Insets.xy(10.0, 6.0), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)) })
-    let tab_active = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), border_w: 1.0, border: .Some(rgb(COLOR_CRIMSON)), color: .Some(rgb(COLOR_TEXT)), radius: 5.0, pad: ui.Insets.xy(10.0, 4.0), font: font_sans(12.0) })
-    let tab_idle = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)), color: .Some(rgb(COLOR_MUTED)), radius: 5.0, pad: ui.Insets.xy(10.0, 4.0), font: font_sans(12.0) })
-    let sec_btn = v.style(btn_secondary_style())
-    let badge_st = v.style(ui.Style { bg: .Some(rgb(0x3B1D24u32)), color: .Some(rgb(COLOR_CURRENT_LANE)), radius: 4.0, pad: ui.Insets.xy(6.0, 2.0), font: font_sans(10.0) })
+priv fn shortcut_binds(s: AppState, mut v: ui.View<Msg>) -> bool {
+    if shortcut_keys("Cmd+K") is .Some(k) { v.key(k.0, k.1, .OpenModal { modal: .CommandPalette }) }
+    for c in vein_core.all_commands(s.locale) {
+        if shortcut_keys(c.shortcut) is .Some(k) { v.key(k.0, k.1, .RunCommand { id: c.id }) }
+    }
+    v.key(.Escape, ui.Mods {}, .ClearNotice)
+    if s.tabs.is_empty() { return false }
+    v.key(.Up, ui.Mods {}, .MoveCommit { by: -1 })
+    v.key(.Down, ui.Mods {}, .MoveCommit { by: 1 })
+    v.key(.PageUp, ui.Mods {}, .MoveCommit { by: -15 })
+    v.key(.PageDown, ui.Mods {}, .MoveCommit { by: 15 })
+    true
+}
 
-    v.row("tab_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
-        draw_vein_logo(mut v, 22.0)
-        let title_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(13.0) })
-        v.text("brand_name", "Vein", title_st)
+/// A thin line between panes.
+pub fn rule(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing) {
+    let st = v.style(ui.Style { bg: .Some(rgb(COLOR_BORDER)) })
+    v.rect(key, ui.Box { w, h, style: st })
+}
+
+priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
+    let mac = std.os.target() is .MacOs
+    // On macOS the window's own buttons are drawn over the start of the bar.
+    let bar_st = v.style(ui.Style { bg: .Some(rgb(COLOR_DEEP)), pad: ui.Insets { left: if mac { 84.0 } else { 12.0 }, top: 0.0, right: 12.0, bottom: 0.0 } })
+    let on_st = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)) })
+    let off_st = v.style(ui.Style { hover_bg: .Some(rgb(COLOR_HOVER)) })
+    let line_on = v.style(ui.Style { bg: .Some(rgb(COLOR_CURRENT_LANE)) })
+    let icon_btn = v.style(ui.Style { radius: 4.0, hover_bg: .Some(rgb(COLOR_BORDER)) })
+    let search_st = v.style(ui.Style { bg: .Some(rgb(COLOR_SURFACE)), hover_bg: .Some(rgb(COLOR_ELEVATED)), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let muted = ink(mut v, COLOR_MUTED, font_sans(13.0))
+    let dim = ink(mut v, COLOR_DIM, font_sans(12.0))
+    let bold = ink(mut v, COLOR_TEXT, font_bold(13.0))
+
+    v.row("tab_bar", ui.Box { w: .Fill, h: .Fixed { pt: TAB_BAR_H }, align: .Center, style: bar_st }) { mut v =>
         if platform_is_linux_beta() {
-            v.text("beta_badge", vein_core.tr(loc, .LinuxBetaBadge), badge_st)
+            v.text("beta_badge", vein_core.tr(s.locale, .LinuxBetaBadge), dim)
+            v.spacer("beta_gap", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
         }
         for i in 0..s.tabs.len() {
-            let t = s.tabs[i]
-            let prefix = match t.tab.kind {
-                .Submodule => "[sub] "
-                .Worktree => "[wt] "
-                .Repo => ""
+            let on = i == s.active_tab
+            let title = s.tabs[i].tab.title.clone()
+            v.col_at("tab", i, ui.Box { w: .Hug, h: .Fixed { pt: TAB_BAR_H }, style: if on { on_st } else { off_st } }) { mut v =>
+                v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: if on { line_on } else { ui.StyleId.none() } })
+                v.row("body", ui.Box { w: .Hug, h: .Fixed { pt: TAB_BAR_H - 4.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 16.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                    match s.tabs[i].tab.kind {
+                        .Submodule => draw_icon(mut v, "kind", .Folder, 14.0, COLOR_DIM)
+                        .Worktree => draw_icon(mut v, "kind", .Branch, 14.0, COLOR_DIM)
+                        .Repo => {}
+                    }
+                    v.text("title", title, if on { bold } else { muted })
+                    v.row("close", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
+                        draw_icon(mut v, "x", .Close, 12.0, COLOR_DIM)
+                    }
+                    v.on_click(.CloseTab { idx: i })
+                    v.describe_label("${vein_core.either(s.locale, "Close", "Cerrar")} $title")
+                }
             }
-            let st = if i == s.active_tab { tab_active } else { tab_idle }
-            v.row_ix(i, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
-                v.button_styled("sel", "$prefix${t.tab.title}", st, .SelectTab { idx: i })
-                v.button_styled("cls", "×", tab_idle, .CloseTab { idx: i })
-            }
+            v.on_click(.SelectTab { idx: i })
+            v.describe_label(title)
         }
-        v.button_styled("tab_open", "+ ${vein_core.tr(loc, .TabNew)}", sec_btn, .OpenModal { modal: .OpenPath })
+        v.row("tab_open", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
+            draw_icon(mut v, "plus", .Plus, 16.0, COLOR_MUTED)
+        }
+        v.on_click(.OpenFolderPicker)
+        v.describe_label(vein_core.tr(s.locale, .OpenRepo))
+        v.space()
+        v.row("palette", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, style: search_st }) { mut v =>
+            draw_icon(mut v, "lens", .Search, 14.0, COLOR_DIM)
+            v.text_box("run", vein_core.either(s.locale, "Run a command", "Ejecutar un comando"), .Fill, .Hug, muted)
+            v.text("keys", shortcut_label("Cmd+K"), dim)
+        }
+        v.on_click(.OpenModal { modal: .CommandPalette })
+        v.describe_label(vein_core.tr(s.locale, .BtnPalette))
     }
 }
 
-priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
-    let loc = s.locale
-    let bar_st = v.style(ui.Style { bg: .Some(rgb(COLOR_SURFACE)), pad: ui.Insets.xy(10.0, 6.0), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)) })
-    let sec_btn = v.style(btn_secondary_style())
-    let pri_btn = v.style(btn_primary_style())
-    let dim_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(11.0) })
+priv fn tool(mut v: ui.View<Msg>, key: str, icon: Icon, label: str, badge: u64, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(rgb(COLOR_ELEVATED)), pad: ui.Insets.xy(10.0, 0.0) })
+    let text = ink(mut v, COLOR_TEXT, font_sans(13.0))
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: 7.0, style: st }) { mut v =>
+        draw_icon(mut v, "icon", icon, 16.0, COLOR_MUTED)
+        v.text("label", label, text)
+        if badge > 0 {
+            let b = v.style(ui.Style { bg: .Some(rgb(COLOR_CRIMSON)), radius: 9.0, pad: ui.Insets.xy(6.0, 0.0) })
+            let n = ink(mut v, COLOR_TEXT, font_medium(12.0))
+            v.row("badge", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: b }) { mut v => v.text("n", "$badge", n) }
+        }
+    }
+    v.on_click(move msg)
+    v.describe_label(if badge > 0 { "$label ($badge)" } else { label.clone() })
+}
 
-    v.row("toolbar", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: bar_st }) { mut v =>
-        v.button_styled("tb_fetch", vein_core.tr(loc, .BtnFetch), sec_btn, .FetchNow)
-        v.button_styled("tb_pull", vein_core.tr(loc, .BtnPull), sec_btn, .PullRequest)
-        v.button_styled("tb_push", vein_core.tr(loc, .BtnPush), pri_btn, .PushNow)
-        v.button_styled("tb_fpush", vein_core.tr(loc, .BtnForcePush), sec_btn, .RequestForcePush)
-        v.button_styled("tb_branch", vein_core.tr(loc, .BtnBranch), sec_btn, .OpenModal { modal: .CreateBranch })
-        v.button_styled("tb_stash", vein_core.tr(loc, .BtnStash), sec_btn, .StashPush)
-        v.button_styled("tb_undo", vein_core.tr(loc, .BtnUndo), sec_btn, .UndoLast)
-        v.button_styled("tb_rebase", vein_core.tr(loc, .BtnRebase), sec_btn, .RunCommand { id: .InteractiveRebase })
-        v.button_styled("tb_term", vein_core.tr(loc, .BtnOpenTerminal), sec_btn, .OpenInTerminal)
-        v.button_styled("tb_gh", vein_core.tr(loc, .BtnGitHub), sec_btn, .OpenGitHub { show_issues: false })
-        v.button_styled("tb_pal", "${vein_core.tr(loc, .BtnPalette)} (K)", sec_btn, .OpenModal { modal: .CommandPalette })
-        v.button_styled("tb_set", vein_core.tr(loc, .BtnSettings), sec_btn, .OpenModal { modal: .Settings })
-        let bg_txt = if s.config.bg_fetch_enabled { vein_core.tr(loc, .BgFetchEnabled) } else { vein_core.tr(loc, .BgFetchDisabled) }
-        v.text("tb_bg", bg_txt, dim_st)
+priv fn draw_toolbar(s: AppState, tab: RepoTabState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let bar_st = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), pad: ui.Insets.xy(12.0, 0.0) })
+    let branch_st = v.style(ui.Style { bg: .Some(rgb(COLOR_SELECTION_BG)), hover_bg: .Some(rgb(0x5C1426u32)), radius: 6.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+    let bold = ink(mut v, COLOR_TEXT, font_bold(13.0))
+    let dim = ink(mut v, COLOR_DIM, font_sans(12.0))
+    let p = tab.pending
+
+    v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: TOOLBAR_H - 1.0 }, align: .Center, gap: 2.0, style: bar_st }) { mut v =>
+        let head = if p.detached || p.branch_name.is_empty() { "HEAD ${p.head_oid[0..std.num.min(p.head_oid.len(), 7)]}" } else { p.branch_name.clone() }
+        v.row("tb_head", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, style: branch_st }) { mut v =>
+            draw_icon(mut v, "icon", .Branch, 16.0, COLOR_TEXT)
+            v.text("name", fit(mut v, head, font_bold(13.0), 220.0), bold)
+            draw_icon(mut v, "down", .Down, 14.0, COLOR_TEXT)
+        }
+        v.on_click(.OpenModal { modal: .PickBranch { action: .Checkout } })
+        v.describe_label("$head: ${vein_core.tr(loc, .BranchActionCheckout)}")
+        v.spacer("tb_g0", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+        tool(mut v, "tb_fetch", .Fetch, vein_core.tr(loc, .BtnFetch), 0, .FetchNow)
+        tool(mut v, "tb_pull", .Pull, vein_core.tr(loc, .BtnPull), p.behind, .PullRequest)
+        tool(mut v, "tb_push", .Push, vein_core.tr(loc, .BtnPush), p.ahead, .PushNow)
+        tool_rule(mut v, "tb_r1")
+        tool(mut v, "tb_branch", .Branch, "Branch", 0, .OpenModal { modal: .CreateBranch })
+        tool(mut v, "tb_stash", .Stash, vein_core.tr(loc, .BtnStash), 0, .StashPush)
+        if tab.undo.can_undo() {
+            tool_rule(mut v, "tb_r2")
+            tool(mut v, "tb_undo", .Undo, vein_core.undo_label(loc, tab.undo.items[tab.undo.items.len() - 1]), 0, .UndoLast)
+        }
+        v.space()
+        let state = if !s.busy.is_empty() { "${s.busy}…" }
+            else if p.rebasing { vein_core.tr(loc, .StatusRebasing) }
+            else if p.merging { vein_core.tr(loc, .StatusMerging) }
+            else if tab.fetched_at > 0 {
+                let age = vein_core.age_label(loc, s.now_s, tab.fetched_at)
+                vein_core.either(loc, "Fetched $age ago", "Fetch hace $age")
+            } else { "" }
+        v.text("tb_state", state, dim)
+        if p.rebasing || p.merging { draw_operation_buttons(loc, p, mut v) }
+        v.spacer("tb_g1", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+        tool(mut v, "tb_term", .Terminal, vein_core.tr(loc, .BtnOpenTerminal), 0, .OpenInTerminal)
+    }
+    rule(mut v, "toolbar_rule", .Fill, .Fixed { pt: 1.0 })
+}
+
+priv fn tool_rule(mut v: ui.View<Msg>, key: str) {
+    v.row(key, ui.Box { w: .Fixed { pt: 17.0 }, h: .Fixed { pt: 20.0 }, justify: .Center }) { mut v =>
+        rule(mut v, "line", .Fixed { pt: 1.0 }, .Fixed { pt: 20.0 })
+    }
+}
+
+/// How to go on with a rebase or a merge that stopped half way.
+priv fn draw_operation_buttons(loc: vein_core.Locale, p: vein_core.PendingChanges, mut v: ui.View<Msg>) {
+    let sec = v.style(btn_small_style(COLOR_TEXT))
+    v.spacer("op_g", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+    if p.rebasing {
+        v.button_styled("op_cont", vein_core.tr(loc, .BtnContinue), sec, .RebaseContinue)
+        v.button_styled("op_skip", vein_core.tr(loc, .BtnSkip), sec, .RebaseSkip)
+        v.button_styled("op_abort", vein_core.tr(loc, .BtnAbort), sec, .RebaseAbort)
+    } else {
+        v.button_styled("op_mabort", vein_core.tr(loc, .BtnAbort), sec, .MergeAbort)
+    }
+}
+
+/// The line between the Graph and the diff. Dragging it shares the space out.
+priv fn draw_split(s: AppState, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { hover_bg: .Some(rgb(COLOR_BORDER)) })
+    v.col("split", ui.Box { w: .Fill, h: .Fixed { pt: SPLIT_H }, justify: .Center, style: st }) { mut v =>
+        rule(mut v, "line", .Fill, .Fixed { pt: 1.0 })
+    }
+    let centre = std.num.max(s.win_h - TAB_BAR_H - TOOLBAR_H - SPLIT_H, 1.0)
+    v.on_drag { e => if e.kind == .Move { .Some(.SetSplit { share: (e.y - TAB_BAR_H - TOOLBAR_H) / centre }) } else { .None } }
+    v.describe_label(vein_core.either(s.locale, "Resize Graph and diff", "Cambiar el alto del Graph y el diff"))
+}
+
+/// What just happened, over the bottom of the window so nothing moves.
+priv fn draw_notice(s: AppState, mut v: ui.View<Msg>) {
+    let bad = !s.error_notice.is_empty()
+    let text = if bad { s.error_notice.clone() } else { s.notice.clone() }
+    if text.is_empty() { return }
+    let wrap_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let color = if bad { COLOR_REMOVED } else { COLOR_ADDED }
+    let card = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), border_w: 1.0, border: .Some(rgb(color)), radius: 8.0, shadow_blur: 18.0, shadow_dy: 4.0, shadow_alpha: 0.5 })
+    let icon_btn = v.style(ui.Style { radius: 4.0, hover_bg: .Some(rgb(COLOR_BORDER)) })
+    let body = ink(mut v, COLOR_TEXT, font_sans(13.0))
+    v.col("notice", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 40.0, top: 0.0, right: 40.0, bottom: 24.0 }, style: wrap_st }) { mut v =>
+        v.row("notice_card", ui.Box { w: .Hug, max_w: 760.0, align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 10.0), style: card }) { mut v =>
+            draw_icon(mut v, "dot", .Dot, 14.0, color)
+            v.text("notice_text", text, body)
+            v.row("notice_close", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
+                draw_icon(mut v, "x", .Close, 12.0, COLOR_DIM)
+            }
+            v.on_click(.ClearNotice)
+            v.describe_label(vein_core.tr(s.locale, .BtnClose))
+        }
+        v.describe_live_polite()
     }
 }
 
 priv fn draw_welcome(s: AppState, mut v: ui.View<Msg>) {
     let loc = s.locale
-    let card_st = v.style(card_style(COLOR_SURFACE, COLOR_BORDER))
-    let pri_btn = v.style(btn_primary_style())
-    let sec_btn = v.style(btn_secondary_style())
-    let h1_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(22.0) })
-    let sub_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(13.0) })
-    let sec_title = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(12.0) })
+    let pri = v.style(btn_primary_style())
+    let sec = v.style(btn_secondary_style())
+    let row_st = v.style(ui.Style { hover_bg: .Some(rgb(COLOR_ELEVATED)), radius: 5.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let h1 = ink(mut v, COLOR_TEXT, font_bold(24.0))
+    let sub = ink(mut v, COLOR_MUTED, font_sans(13.0))
+    let dim = ink(mut v, COLOR_DIM, font_medium(12.0))
+    let path_st = ink(mut v, COLOR_DIM, font_sans(12.0))
+    let name_st = ink(mut v, COLOR_TEXT, font_sans(13.0))
 
-    v.col("welcome_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0, pad: ui.Insets.all(32.0) }) { mut v =>
-        v.col("welcome_card", ui.Box { w: .Fixed { pt: 520.0 }, gap: 14.0, pad: ui.Insets.all(24.0), style: card_st }) { mut v =>
-            v.row("welcome_hdr", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                draw_vein_logo(mut v, 40.0)
+    v.col("welcome_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("welcome_card", ui.Box { w: .Fixed { pt: 520.0 }, gap: 18.0 }) { mut v =>
+            v.row("welcome_hdr", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+                draw_vein_logo(mut v, 56.0)
                 v.col("welcome_titles", ui.Box { gap: 2.0 }) { mut v =>
-                    v.text("w_title", vein_core.tr(loc, .WelcomeTitle), h1_st)
-                    v.text("w_sub", vein_core.tr(loc, .WelcomeSubtitle), sub_st)
+                    v.text("w_title", "Vein", h1)
+                    v.text("w_sub", vein_core.tr(loc, .WelcomeSubtitle), sub)
                 }
             }
-            v.field("open_path_input", vein_core.tr(loc, .PathPlaceholder), s.input_path, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputPath { text: move t } }
             v.row("welcome_actions", ui.Box { gap: 8.0 }) { mut v =>
-                v.button_styled("w_open", vein_core.tr(loc, .OpenRepo), pri_btn, .OpenPathSubmit)
-                if std.os.target() is .MacOs {
-                    v.button_styled("w_pick", vein_core.tr(loc, .OpenFolderPicker), sec_btn, .OpenFolderPicker)
-                }
-                v.button_styled("w_clone", vein_core.tr(loc, .CloneRepo), sec_btn, .OpenModal { modal: .CloneRepo })
+                v.button_styled("w_open", vein_core.tr(loc, .OpenRepo), pri, .OpenFolderPicker)
+                v.button_styled("w_path", vein_core.either(loc, "Type a path", "Escribir una ruta"), sec, .OpenModal { modal: .OpenPath })
+                v.button_styled("w_clone", vein_core.tr(loc, .CloneRepo), sec, .OpenModal { modal: .CloneRepo })
             }
-            v.text("w_recent_hdr", vein_core.tr(loc, .RecentRepos), sec_title)
-            if s.config.recent_repos.is_empty() {
-                v.text("w_no_recent", vein_core.tr(loc, .NoRecentRepos), sub_st)
-            } else {
-                for i in 0..s.config.recent_repos.len() {
-                    let rp = s.config.recent_repos[i]
-                    v.button_styled("recent_$i", rp, sec_btn, .OpenRecent { path: rp.clone() })
+            if !s.config.recent_repos.is_empty() {
+                v.col("w_recent", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("w_recent_hdr", vein_core.tr(loc, .RecentRepos), dim)
+                    for i in 0..std.num.min(s.config.recent_repos.len(), 8) {
+                        let rp = s.config.recent_repos[i]
+                        let name = vein_core.repo_display_name(rp)
+                        v.row_at("recent", i, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                            v.text("name", name, name_st)
+                            v.text("path", fit(mut v, rp, font_sans(12.0), 340.0), path_st)
+                        }
+                        v.on_click(.OpenRecent { path: rp.clone() })
+                        v.describe_label("$name, $rp")
+                    }
                 }
             }
         }

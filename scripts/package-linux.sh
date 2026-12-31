@@ -12,16 +12,17 @@ mkdir -p target
 blood build vein.main -o target/vein
 
 rm -rf "$OUT" "$TAR"
-mkdir -p "$OUT"
-cp target/vein "$OUT/vein"
+mkdir -p "$OUT/bin" "$OUT/share/vein/fonts"
+cp target/vein "$OUT/bin/vein"
+cp assets/fonts/* "$OUT/share/vein/fonts/"
 cp assets/icon.svg "$OUT/icon.svg"
 cp LICENSE "$OUT/LICENSE"
 
 cat > "$OUT/README.txt" <<'EOF'
 Vein (Linux x86-64 beta)
 Requires Git 2.43 or newer. Optional: gh CLI for GitHub Pull Requests and Issues.
-Run `./vein` or `./vein /path/to/repo`.
-Headless self-check: `./vein --check`.
+Run `bin/vein` or `bin/vein /path/to/repo`. Keep `share/` beside `bin/`: it holds the fonts.
+Headless self-check: `bin/vein --check`.
 For GPU rendering, ensure Vulkan drivers and libwgpu_native.so (v29) are installed.
 EOF
 

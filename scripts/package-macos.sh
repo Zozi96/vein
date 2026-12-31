@@ -13,9 +13,10 @@ mkdir -p target
 blood build vein.main -o target/vein
 
 rm -rf "$OUT" "$ZIP"
-mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
+mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources/fonts"
 cp target/vein "$OUT/Contents/MacOS/vein"
-cp assets/icon.svg "$OUT/Contents/Resources/icon.svg"
+cp assets/icon.icns "$OUT/Contents/Resources/icon.icns"
+cp assets/fonts/* "$OUT/Contents/Resources/fonts/"
 cp LICENSE "$OUT/Contents/Resources/LICENSE"
 
 cat > "$OUT/Contents/Info.plist" <<EOF
@@ -42,7 +43,7 @@ cat > "$OUT/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>CFBundleIconFile</key>
-  <string>icon.svg</string>
+  <string>icon</string>
 </dict>
 </plist>
 EOF

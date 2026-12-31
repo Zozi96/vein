@@ -21,12 +21,13 @@ for i in range(1, n + 1):
     msg = f"commit {i}\n".encode()
     sys.stdout.buffer.write(
         f"commit refs/heads/main\n"
+        f"mark :{i}\n"
         f"committer Bench <bench@vein.local> {ts + i} +0000\n"
         f"data {len(msg)}\n".encode() + msg
     )
     if i > 1:
         sys.stdout.buffer.write(b"from :%d\n" % (i - 1))
-    sys.stdout.buffer.write(f"mark :{i}\nM 100644 inline f.txt\ndata 8\n{i:08d}\n\n".encode())
+    sys.stdout.buffer.write(f"M 100644 inline f.txt\ndata 8\n{i:08d}\n\n".encode())
 PY
 
 FMT='--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ad%x1f%D%x1f%s%x1f%b%x1e'

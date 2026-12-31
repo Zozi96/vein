@@ -1,0 +1,82 @@
+/// The rows of a diff as they are drawn, from top to bottom, and the text a selection copies.
+namespace vein
+
+pub const DIFF_ROW_H: f32 = 20.0
+pub const HUNK_ROW_H: f32 = 28.0
+
+@derive(Copy, Eq)
+pub struct DiffRow {
+    /// The bar above a hunk, with its buttons.
+    pub is_head: bool = false,
+    pub hunk: u64 = 0,
+    /// Line of the hunk on the left, or the only one in a unified diff.
+    pub left: Option<u64> = .None,
+    pub right: Option<u64> = .None,
+    /// Distance from the top of the diff.
+    pub y: f32 = 0.0,
+}
+
+pub fn DiffRow.height(r: DiffRow) -> f32 { if r.is_head { HUNK_ROW_H } else { DIFF_ROW_H } }
+
+pub fn diff_rows(fd: vein_core.FileDiff, mode: vein_core.DiffMode) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    let y: f32 = 0.0
+    if mode == .Unified {
+        for h in 0..fd.hunks.len() {
+            rows.push(DiffRow { is_head: true, hunk: h, y })
+            y += HUNK_ROW_H
+            for l in 0..fd.hunks[h].lines.len() {
+                rows.push(DiffRow { hunk: h, left: .Some(l), y })
+                y += DIFF_ROW_H
+            }
+        }
+        return rows
+    }
+    let hunk: u64 = 0
+    let first = true
+    for r in vein_core.to_side_by_side(fd) {
+        if r.is_hunk_header {
+            if !first { hunk += 1 }
+            first = false
+            rows.push(DiffRow { is_head: true, hunk, y })
+            y += HUNK_ROW_H
+        } else {
+            rows.push(DiffRow { hunk, left: r.left_line, right: r.right_line, y })
+            y += DIFF_ROW_H
+        }
+    }
+    rows
+}
+
+pub fn rows_height(rows: [DiffRow]) -> f32 {
+    if rows.is_empty() { return 0.0 }
+    let last = rows[rows.len() - 1]
+    last.y + last.height()
+}
+
+/// The row that covers `y`, or the nearest one.
+pub fn row_at(rows: [DiffRow], y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = rows.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if rows[mid].y <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// One line of text for each row. A side-by-side diff has two texts: `right` picks one.
+pub fn rows_text(fd: vein_core.FileDiff, rows: [DiffRow], mode: vein_core.DiffMode, right: bool) -> str {
+    let out = ""
+    for i in 0..rows.len() {
+        if i > 0 { out.push("\n") }
+        let r = rows[i]
+        if r.is_head {
+            out.push(fd.hunks[r.hunk].header)
+            continue
+        }
+        let l = if mode == .SideBySide && right { r.right } else { r.left }
+        if l is .Some(k) { out.push(fd.hunks[r.hunk].lines[k].text) }
+    }
+    out
+}

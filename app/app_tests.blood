@@ -19,7 +19,7 @@ test "headless UI draws 4-pane workspace in Unified and Side-by-Side modes" {
         assert s.config.diff_mode == .SideBySide
 
         on(mut s, .ToggleDiffLineSelect { hunk_idx: 0, line_idx: 1 }, mut cmds)
-        assert s.tabs[0].selected_diff_lines.len() == 1
+        assert s.tabs[0].diff_lines.len() == 1
         let _ = scene.step_outline_with(s, mut shell, text, draw)
     }
 }
@@ -42,16 +42,15 @@ test "commit editor supports dead-key composition, clipboard request slots, and 
         on(mut s, .EditorKey { key: .Char { ch: 118u32 }, mods: ui.Mods { cmd: true } }, mut cmds)
         assert s.want_paste
 
-        // Populate >16 lines so fractional scroll can advance top.
-        let many = ""
-        for i in 0..40u64 { many.push("line $i\n") }
-        s.tabs[0].diff_buffer.set_text(many)
-
-        // Slow trackpad scrolling accumulates fractions downwards.
-        on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.35 }, mut cmds)
-        on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.35 }, mut cmds)
-        on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.35 }, mut cmds)
-        assert s.tabs[0].diff_scroll.top >= 1 && s.tabs[0].diff_scroll.frac > 0.0
+        // Slow trackpad scrolling moves the diff point by point, and stops at both ends.
+        s.win_h = 300.0
+        on(mut s, .DiffScroll { dx: 0.0, dy: 3.5, max_x: 0.0 }, mut cmds)
+        on(mut s, .DiffScroll { dx: 0.0, dy: 3.5, max_x: 0.0 }, mut cmds)
+        assert s.tabs[0].diff_y == 7.0
+        on(mut s, .DiffScroll { dx: 0.0, dy: 9000.0, max_x: 0.0 }, mut cmds)
+        assert s.tabs[0].diff_y == rows_height(s.tabs[0].diff_rows) - diff_view_h(300.0, s.split)
+        on(mut s, .DiffScroll { dx: 0.0, dy: -9000.0, max_x: 0.0 }, mut cmds)
+        assert s.tabs[0].diff_y == 0.0
     }
 }
 
@@ -66,8 +65,7 @@ test "behaviour rules: local discard uses Snapshot+Undo; remote ops require conf
         assert s.tabs[0].undo.can_undo()
 
         // Branch drag-and-drop: opens BranchDrop menu, never executes merge automatically.
-        on(mut s, .BranchDragStart { name: "feat/glow" }, mut cmds)
-        on(mut s, .BranchDropOn { target: "main" }, mut cmds)
+        on(mut s, .BranchDropOn { source: "feat/glow", target: "main" }, mut cmds)
         assert s.modal is .BranchDrop { .. }
 
         // Remote mutations: ALWAYS open ConfirmRemote.
@@ -79,8 +77,8 @@ test "behaviour rules: local discard uses Snapshot+Undo; remote ops require conf
         assert s.modal is .ConfirmRemote { .. }
 
         // AskPass clears secret immediately after submission.
-        s.modal = .AskPass { prompt: "Passphrase", retry: .Fetch }
-        on(mut s, .SetInputSecret { text: "super-secret" }, mut cmds)
+        s.modal = .AskPass { prompt: "Passphrase", retry: .Fetch { asked: true } }
+        on(mut s, .TypeSecret { text: "super-secret" }, mut cmds)
         on(mut s, .AskPassSubmit, mut cmds)
         assert s.input_secret.is_empty()
     }
@@ -117,5 +115,84 @@ test "EN/ES toggle, Command Palette, Rebase, Conflict Editor, and GitHub modals 
         on(mut s, .OpenGitHub { show_issues: false }, mut cmds)
         let _ = scene.step_outline_with(s, mut shell, text, draw)
         assert s.tabs[0].prs.len() == 1
+    }
+}
+
+test "a dialog lies over the content and never moves it" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, ui.desktop.Host.Memory } {
+        let scene = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let s = mock_app()
+        let _ = scene.step_outline_with(s, mut shell, text, draw)
+        let content = ui.key("vein_root").child("content")
+        let .Some(before) = scene.rect_of(content) else { assert false; return }
+        assert before.h == 800.0
+        assert scene.rect_of(editor_id()) is .Some(_)
+
+        let cmds = ui.Cmds<Msg>.new()
+        on(mut s, .OpenModal { modal: .CreateBranch }, mut cmds)
+        scene.invalidate()
+        let _ = scene.step_outline_with(s, mut shell, text, draw)
+        let .Some(under) = scene.rect_of(content) else { assert false; return }
+        assert under.h == before.h && under.y == before.y
+        let .Some(back) = scene.rect_of(ui.key("vein_root").child("modal_backdrop")) else { assert false; return }
+        assert back.h == 800.0 && back.w == 1280.0
+        assert scene.rect_of(modal_field_id("nm_in")) is .Some(_)
+    }
+}
+
+test "real repository: click and double click on a Branch, commit, discard one hunk, and Undo" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, ui.desktop.Host.Memory } {
+        let tmp = std.test.TempDir.with_prefix("vein-app")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        let file = std.path.join(repo, "a.txt")
+        for args in [["init", "-b", "main"], ["config", "user.name", "Vein Test"], ["config", "user.email", "test@vein.local"], ["config", "commit.gpgsign", "false"]] {
+            let _ = vein_core.run_git(repo, args)?
+        }
+        std.sys.write_text(file, "one\n")?
+        vein_core.stage_all(repo)?
+        vein_core.git_commit(repo, "first", false)?
+        vein_core.create_branch(repo, "topic", "", false)?
+
+        // Nothing here is written to the settings of the user.
+        let s = AppState.new(vein_core.AppConfig.default(), .En)
+        s.persist = false
+        let cmds = ui.Cmds<Msg>.new()
+        open_repo_tab(mut s, repo, .Repo)
+        run_jobs_now(mut s)
+        assert s.tabs[0].commits.len() == 1 && s.tabs[0].history_full
+
+        let tip = s.tabs[0].commits[0].oid.clone()
+        on(mut s, .ClickBranch { name: "topic", oid: tip.clone() }, mut cmds)
+        run_jobs_now(mut s)
+        assert s.tabs[0].current_branch() == "main"
+        assert s.tabs[0].selected_commit_idx == .Some(0)
+        on(mut s, .ClickBranch { name: "topic", oid: tip.clone() }, mut cmds)
+        run_jobs_now(mut s)
+        assert s.tabs[0].current_branch() == "topic"
+
+        std.sys.write_text(file, "one\ntwo\n")?
+        on(mut s, .RefreshActive, mut cmds)
+        run_jobs_now(mut s)
+        on(mut s, .SelectPending, mut cmds)
+        run_jobs_now(mut s)
+        assert s.tabs[0].pending.files.len() == 1
+        on(mut s, .DiscardPart { hunk_idx: 0 }, mut cmds)
+        run_jobs_now(mut s)
+        assert std.sys.Fs.read_text(file)? == "one\n"
+        on(mut s, .UndoLast, mut cmds)
+        run_jobs_now(mut s)
+        assert std.sys.Fs.read_text(file)? == "one\ntwo\n"
+
+        on(mut s, .StageAll, mut cmds)
+        on(mut s, .SetSummary { text: "second" }, mut cmds)
+        on(mut s, .EditorInsert { text: "why" }, mut cmds)
+        on(mut s, .CommitSubmit, mut cmds)
+        run_jobs_now(mut s)
+        assert s.tabs[0].commits.len() == 2
+        let log = vein_core.run_git(repo, ["log", "-1", "--format=%B"])?
+        assert log.stdout.trim() == "second\n\nwhy"
     }
 }

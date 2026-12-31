@@ -1,41 +1,59 @@
 namespace vein_core
 
-priv fn mk_commit(oid: str, parents: Vec<str>, refs: Vec<str>) -> Commit {
-    let short_oid = if oid.len() > 7 { oid[0..7].clone() } else { oid.clone() }
-    Commit { oid: oid.clone(), short_oid, parents: parents.clone(), subject: "msg", body: "", author: "A", author_email: "a@b", timestamp: 0, date_short: "2026-12-30", refs: refs.clone() }
+priv fn mk_commit(oid: str, parents: Vec<str>) -> Commit {
+    Commit { oid: oid.clone(), short_oid: oid.clone(), parents: parents.clone(), subject: "msg", body: "", author: "A", author_email: "a@b", timestamp: 0, date_short: "2026-12-30", refs: [] }
 }
 
-test "graph marks HEAD lineage current and preserves lane colours without branch labels" {
-    let commits: Vec<Commit> = [
-        mk_commit("c4", ["c2", "c3"], ["HEAD -> main"]),
-        mk_commit("c3", ["c1"], []), // Deleted branch: no refs, still keeps its own Lane colour!
-        mk_commit("c2", ["c1"], []),
-        mk_commit("c1", [], []),
-    ]
+/// The Lane where each line that leaves row `i` arrives.
+priv fn arrivals(rows: [GraphRow], i: u64) -> Vec<u64> {
+    [e.to_lane for e in rows[i].links]
+}
+
+test "a merged Branch keeps its own Lane and colour after it is deleted" {
+    let commits: Vec<Commit> = [mk_commit("c4", ["c2", "c3"]), mk_commit("c3", ["c1"]), mk_commit("c2", ["c1"]), mk_commit("c1", [])]
     let rows = compute_graph(commits, "c4")
-    assert rows.len() == 4
-    assert rows[0].is_current
-    assert rows[0].is_merge
-    assert rows[0].color_idx == 0
-    // c3 is on a secondary Lane with non-zero persistent colour.
-    assert !rows[1].is_current
-    assert rows[1].lane == 1
-    assert rows[1].color_idx > 0
-    // c2 continues HEAD's current Lane.
-    assert rows[2].is_current
-    assert rows[2].lane == 0
-    // c1 closes the root commit.
-    assert rows[3].is_current
+    // Pending Changes, then the commits.
+    assert rows.len() == 5
+    assert rows[0].is_current && rows[0].lane == 0
+    assert rows[1].is_head && rows[1].is_merge && rows[1].color_idx == 0
+    assert rows[2].lane == 1 && !rows[2].is_current && rows[2].color_idx > 0
+    assert rows[3].lane == 0 && rows[3].is_current
+    // Both Lanes meet at c1's node, not beside it.
+    assert arrivals(rows, 3) == [0, 0] || arrivals(rows, 3) == [0]
+    for to in arrivals(rows, 3) { assert to == rows[4].lane }
+    assert rows[4].is_current && rows[4].links.is_empty()
 }
 
-test "graph handles 10,000 linear commits cleanly" {
+test "the current Lane is HEAD's even when other Branches are newer or fork from it" {
+    // `new` is newer than HEAD; both come from `base`.
+    let commits: Vec<Commit> = [mk_commit("new", ["base"]), mk_commit("head", ["base"]), mk_commit("base", ["root"]), mk_commit("root", [])]
+    let rows = compute_graph(commits, "head")
+    assert !rows[1].is_current && rows[1].lane == 1
+    assert rows[2].is_head && rows[2].lane == 0
+    assert rows[3].is_current && rows[3].lane == 0
+    assert rows[4].is_current && rows[4].lane == 0
+    // `new` waits for `base` in its own Lane and joins the current one there.
+    for to in arrivals(rows, 2) { assert to == 0 }
+}
+
+test "a repository without commits has only Pending Changes" {
+    let rows = compute_graph([], "")
+    assert rows.len() == 1
+    assert rows[0].links.is_empty()
+}
+
+test "every line starts and ends where the rows say, in a long history with merges" {
     let commits: Vec<Commit> = []
-    for i in 0..10000u64 {
-        let oid = "h$i"
-        let parents: Vec<str> = if i + 1 < 10000 { ["h${i + 1}"] } else { [] }
-        commits.push(mk_commit(oid, parents, []))
+    for i in 0..5000u64 {
+        let parents: Vec<str> = if i + 1 >= 5000 { [] } else if i % 7 == 0 && i + 5 < 5000 { ["h${i + 1}", "h${i + 5}"] } else { ["h${i + 1}"] }
+        commits.push(mk_commit("h$i", parents))
     }
     let rows = compute_graph(commits, "h0")
-    assert rows.len() == 10000
-    assert rows[9999].is_current
+    assert rows.len() == 5001
+    assert rows[5000].is_current
+    for i in 0..5000u64 {
+        let reached = false
+        for e in rows[i].links { if e.to_lane == rows[i + 1].lane { reached = true } }
+        assert reached
+    }
 }

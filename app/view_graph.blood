@@ -1,115 +1,197 @@
-/// Virtualized Graph pane with canvas-drawn Lanes.
-/// The current HEAD Lane renders thicker in #E8304F with a soft crimson glow.
-/// Other Lanes retain their assigned colour even after their Branches are deleted.
+/// The Graph: Pending Changes, then one row a commit, with the Lanes drawn beside them.
+/// Only the rows on screen are drawn, so a long history scrolls as fast as a short one.
 namespace vein
 
-priv const GRAPH_VISIBLE_ROWS: u64 = 18
+priv const LANE_X: f32 = 22.0
+priv const LANE_STEP: f32 = 20.0
+priv const LANES_MIN_W: f32 = 104.0
+priv const LANES_MAX_W: f32 = 224.0
+priv const AUTHOR_W: f32 = 92.0
+priv const AGE_W: f32 = 72.0
+priv const HASH_W: f32 = 68.0
+
+priv struct GraphStyles {
+    row: ui.StyleId,
+    row_on: ui.StyleId,
+    subject: ui.StyleId,
+    merge: ui.StyleId,
+    bold: ui.StyleId,
+    author: ui.StyleId,
+    age: ui.StyleId,
+    hash: ui.StyleId,
+}
 
 pub fn draw_graph_pane(s: AppState, tab: RepoTabState, mut v: ui.View<Msg>) {
     let loc = s.locale
-    let st = v.style(panel_style(COLOR_BG))
-    let hdr_st = v.style(ui.Style { bg: .Some(rgb(COLOR_SURFACE)), pad: ui.Insets.xy(10.0, 4.0), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)) })
-    let hdr_txt = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(11.0) })
-    let row_sel = v.style(ui.Style { bg: .Some(rgb(0x2D161Cu32)), pad: ui.Insets.xy(6.0, 2.0) })
-    let row_idle = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), hover_bg: .Some(rgb(COLOR_SURFACE)), pad: ui.Insets.xy(6.0, 2.0) })
-    let subj_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(12.0) })
-    let meta_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_mono(11.0) })
-    let pill_head = v.style(ui.Style { bg: .Some(rgb(0x4A1220u32)), border_w: 1.0, border: .Some(rgb(COLOR_CURRENT_LANE)), color: .Some(rgb(COLOR_TEXT)), radius: 4.0, pad: ui.Insets.xy(5.0, 1.0), font: font_sans(10.0) })
-    let pill_ref = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)), color: .Some(rgb(COLOR_MUTED)), radius: 4.0, pad: ui.Insets.xy(5.0, 1.0), font: font_sans(10.0) })
+    let dim = ink(mut v, COLOR_DIM, font_sans(12.0))
+    let st = GraphStyles {
+        row: v.style(ui.Style { hover_bg: .Some(rgb(COLOR_HOVER)), clip_children: true }),
+        row_on: v.style(ui.Style { bg: .Some(rgb(COLOR_SELECTION_BG)), clip_children: true }),
+        subject: ink(mut v, COLOR_TEXT, font_sans(13.0)),
+        merge: ink(mut v, COLOR_MUTED, font_sans(13.0)),
+        bold: ink(mut v, COLOR_TEXT, font_bold(13.0)),
+        author: ink(mut v, COLOR_MUTED, font_sans(13.0)),
+        age: ink(mut v, COLOR_DIM, font_sans(13.0)),
+        hash: ink(mut v, COLOR_DIM, font_mono(12.0)),
+    }
+    let view_h = graph_view_h(s.win_h, s.split)
+    let count = tab.graph_rows.len()
+    let y = clamp_scroll(tab.graph_y, count.to_f32() * GRAPH_ROW_H, view_h)
+    let first = (y / GRAPH_ROW_H).to_u64()
+    let end = std.num.min(first + (view_h / GRAPH_ROW_H).to_u64() + 2, count)
 
-    v.col("graph_pane", ui.Box { w: .Fill, h: .Fixed { pt: 290.0 }, style: st }) { mut v =>
-        v.row("graph_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
-            v.text("gh_title", "${vein_core.tr(loc, .PaneGraph)} (${tab.commits.len()})", hdr_txt)
-            let state_badge = if tab.pending.rebasing { vein_core.tr(loc, .StatusRebasing) }
-                else if tab.pending.merging { vein_core.tr(loc, .StatusMerging) }
-                else if tab.pending.detached { vein_core.tr(loc, .StatusDetached) }
-                else { tab.pending.branch_name.clone() }
-            v.text("gh_state", state_badge, hdr_txt)
-        }
+    // Room for the Lanes so far. Past the widest column they get closer together.
+    let lanes: u64 = if end > 0 { tab.graph_rows[end - 1].max_lanes } else { 1 }
+    let step = std.num.clamp((LANES_MAX_W - LANE_X * 2.0) / std.num.max(lanes.to_f32() - 1.0, 1.0), 6.0, LANE_STEP)
+    let lanes_w = std.num.clamp(LANE_X * 2.0 + (lanes.to_f32() - 1.0) * step, LANES_MIN_W, LANES_MAX_W)
+    let subject_w = std.num.max(v.width() - SIDEBAR_W - RIGHT_W - lanes_w - AUTHOR_W - AGE_W - HASH_W - 32.0 - 14.0, 80.0)
 
-        let start = tab.graph_scroll.top
-        let end = std.num.min(start + GRAPH_VISIBLE_ROWS, tab.commits.len())
-        if tab.commits.is_empty() {
-            v.text("graph_empty", vein_core.tr(loc, .NoCommitSelected), meta_st)
-        } else {
-            v.col("graph_rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                for i in start..end {
-                    let c = tab.commits[i]
-                    let is_sel = match tab.selected_commit_idx { .Some(si) => si == i, .None => false }
-                    let rst = if is_sel { row_sel } else { row_idle }
-                    let has_gr = i < tab.graph_rows.len()
-                    let lane_w: f32 = if has_gr {
-                        std.num.clamp((tab.graph_rows[i].max_lanes + 1).to_f32() * LANE_STEP + 10.0, 48.0, 160.0)
-                    } else { 48.0 }
-
-                    v.row_at("gr", i, ui.Box { w: .Fill, h: .Fixed { pt: GRAPH_ROW_H }, align: .Center, gap: 6.0, style: rst }) { mut v =>
-                        if has_gr {
-                            let gr = tab.graph_rows[i]
-                            v.canvas_static("ln_$i", ui.Size { w: lane_w, h: GRAPH_ROW_H }) { mut ctx =>
-                                let mid_y = GRAPH_ROW_H * 0.5
-                                let cx = 12.0 + gr.lane.to_f32() * LANE_STEP
-                                // Pass-through active Lanes.
-                                for k in 0..gr.active_lanes.len() {
-                                    let al = gr.active_lanes[k]
-                                    if al == gr.lane { continue }
-                                    let ax = 12.0 + al.to_f32() * LANE_STEP
-                                    let col_hex = lane_color_hex(gr.active_colors[k], gr.active_current[k])
-                                    let w: f32 = if gr.active_current[k] { 2.8 } else { 1.7 }
-                                    if gr.active_current[k] {
-                                        ctx.line(ui.canvas.Pt { x: ax, y: 0.0 }, ui.canvas.Pt { x: ax, y: GRAPH_ROW_H }, ui.canvas.StrokeStyle { width: 6.0, ink: rgba(COLOR_CURRENT_LANE, 0.20) })
-                                    }
-                                    ctx.line(ui.canvas.Pt { x: ax, y: 0.0 }, ui.canvas.Pt { x: ax, y: GRAPH_ROW_H }, ui.canvas.StrokeStyle { width: w, ink: rgb(col_hex) })
-                                }
-                                // Top edges arriving at this commit.
-                                for e in gr.top_edges {
-                                    let fx = 12.0 + e.from_lane.to_f32() * LANE_STEP
-                                    let tx = 12.0 + e.to_lane.to_f32() * LANE_STEP
-                                    let hex = lane_color_hex(e.color_idx, e.is_current)
-                                    let w: f32 = if e.is_current { 3.0 } else { 1.8 }
-                                    if e.is_current {
-                                        ctx.quad_bezier(ui.canvas.Pt { x: fx, y: 0.0 }, ui.canvas.Pt { x: fx, y: mid_y * 0.6 }, ui.canvas.Pt { x: tx, y: mid_y }, ui.canvas.StrokeStyle { width: 6.5, ink: rgba(COLOR_CURRENT_LANE, 0.22) })
-                                    }
-                                    ctx.quad_bezier(ui.canvas.Pt { x: fx, y: 0.0 }, ui.canvas.Pt { x: fx, y: mid_y * 0.6 }, ui.canvas.Pt { x: tx, y: mid_y }, ui.canvas.StrokeStyle { width: w, ink: rgb(hex) })
-                                }
-                                // Bottom edges descending to parents.
-                                for e in gr.bottom_edges {
-                                    let fx = 12.0 + e.from_lane.to_f32() * LANE_STEP
-                                    let tx = 12.0 + e.to_lane.to_f32() * LANE_STEP
-                                    let hex = lane_color_hex(e.color_idx, e.is_current)
-                                    let w: f32 = if e.is_current { 3.0 } else { 1.8 }
-                                    if e.is_current {
-                                        ctx.quad_bezier(ui.canvas.Pt { x: fx, y: mid_y }, ui.canvas.Pt { x: tx, y: mid_y + 6.0 }, ui.canvas.Pt { x: tx, y: GRAPH_ROW_H }, ui.canvas.StrokeStyle { width: 6.5, ink: rgba(COLOR_CURRENT_LANE, 0.22) })
-                                    }
-                                    ctx.quad_bezier(ui.canvas.Pt { x: fx, y: mid_y }, ui.canvas.Pt { x: tx, y: mid_y + 6.0 }, ui.canvas.Pt { x: tx, y: GRAPH_ROW_H }, ui.canvas.StrokeStyle { width: w, ink: rgb(hex) })
-                                }
-                                // Commit node dot (glowing halo for current Lane).
-                                let node_hex = lane_color_hex(gr.color_idx, gr.is_current)
-                                if gr.is_current {
-                                    ctx.ring(ui.canvas.Pt { x: cx, y: mid_y }, 6.5, 0.0, 6.2831853, 1.0, ui.canvas.StrokeStyle { width: 3.0, ink: rgba(COLOR_CURRENT_LANE, 0.28) })
-                                }
-                                let rad: f32 = if gr.is_merge { 4.8 } else { 4.0 }
-                                ctx.ring(ui.canvas.Pt { x: cx, y: mid_y }, rad, 0.0, 6.2831853, 1.0, ui.canvas.StrokeStyle { width: 2.2, ink: rgb(node_hex) })
-                            }
-                        }
-                        for r in 0..c.refs.len() {
-                            let rf = c.refs[r]
-                            let pst = if rf.contains("HEAD") { pill_head } else { pill_ref }
-                            v.text("ref_$r", rf, pst)
-                        }
-                        v.text("subj", c.subject, subj_st)
-                        v.text("auth", c.author, meta_st)
-                        v.text("date", c.date_short, meta_st)
-                        v.text("sha", c.short_oid, meta_st)
-                        v.on_click(.SelectCommit { idx: i })
-                    }
+    v.row("graph_hdr", ui.Box { w: .Fill, h: .Fixed { pt: GRAPH_HEAD_H - 1.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+        v.row("h_graph", ui.Box { w: .Fixed { pt: lanes_w }, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => v.text("t", "Graph", dim) }
+        v.text_box("h_commit", "Commit", .Fixed { pt: subject_w }, .Hug, dim)
+        v.text_box("h_author", vein_core.tr(loc, .CommitAuthor), .Fixed { pt: AUTHOR_W }, .Hug, dim)
+        v.text_box("h_age", vein_core.either(loc, "Age", "Edad"), .Fixed { pt: AGE_W }, .Hug, dim)
+        v.text_box("h_hash", "Hash", .Fixed { pt: HASH_W }, .Hug, dim)
+    }
+    rule(mut v, "graph_rule", .Fill, .Fixed { pt: 1.0 })
+    v.list("graph_rows", ui.Box { w: .Fill, h: .Fixed { pt: view_h } }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * GRAPH_ROW_H - y, sticky: .None, count }) { mut v =>
+        for i in first..end {
+            let on = if i == 0 { tab.right_mode == .PendingChanges } else { tab.right_mode == .CommitDetails && tab.selected_commit_idx == .Some(i - 1) }
+            v.row_at("gr", i, ui.Box { w: .Fill, h: .Fixed { pt: GRAPH_ROW_H }, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0 }, style: if on { st.row_on } else { st.row } }) { mut v =>
+                draw_lanes(tab.graph_rows, i, step, lanes_w, if on { COLOR_SELECTION_BG } else { COLOR_BG }, mut v)
+                if i == 0 {
+                    draw_pending_row(loc, tab, st, mut v)
+                } else {
+                    draw_commit_row(s, tab, i, st, subject_w, mut v)
                 }
             }
-            v.on_input { move e =>
-                match e.kind {
-                    .Wheel { dy, .. } => .Send(.GraphScroll { dy_rows: dy / GRAPH_ROW_H })
-                    _ => .Pass
-                }
+            if i == 0 {
+                v.on_click(.SelectPending)
+                v.describe_label(vein_core.tr(loc, .PanePendingChanges))
+            } else {
+                let c = tab.commits[i - 1]
+                v.on_click(.SelectCommit { idx: i - 1 })
+                v.describe_label("${c.subject}, ${c.author}, ${c.short_oid}")
             }
         }
     }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.GraphScroll { dy })
+            _ => .Pass
+        }
+    }
+}
+
+priv fn draw_pending_row(loc: vein_core.Locale, tab: RepoTabState, st: GraphStyles, mut v: ui.View<Msg>) {
+    let files = tab.pending.files.len()
+    let staged: u64 = 0
+    for f in tab.pending.files { if f.staged { staged += 1 } }
+    let what = if files == 0 { vein_core.either(loc, "nothing to commit", "nada para commit") }
+        else { "${count_files(loc, files)}, $staged staged" }
+    v.row("pending", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+        v.text("name", vein_core.tr(loc, .PanePendingChanges), st.bold)
+        v.text("what", what, st.merge)
+    }
+}
+
+pub fn count_files(loc: vein_core.Locale, n: u64) -> str {
+    if n == 1 { vein_core.either(loc, "1 file", "1 archivo") } else { vein_core.either(loc, "$n files", "$n archivos") }
+}
+
+priv fn draw_commit_row(s: AppState, tab: RepoTabState, i: u64, st: GraphStyles, subject_w: f32, mut v: ui.View<Msg>) {
+    let c = tab.commits[i - 1]
+    let g = tab.graph_rows[i]
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("commit", ui.Box { w: .Fixed { pt: subject_w }, h: .Fill, align: .Center, gap: 7.0, style: clip }) { mut v =>
+        let room = subject_w
+        // The Branch checked out first, then local ones, remote ones and tags.
+        let kinds: [vein_core.RefKind] = [.Head, .Local, .Remote, .Tag]
+        for k in kinds {
+            for r in 0..c.refs.len() {
+                let .Some(label) = vein_core.parse_ref_label(c.refs[r]) else { continue }
+                // The subject keeps some space however many labels there are.
+                if label.kind != k || room < 160.0 { continue }
+                room -= draw_ref(label, lane_color_hex(g.color_idx, g.is_current), r, mut v) + 7.0
+            }
+        }
+        v.text("subject", fit(mut v, c.subject, font_sans(13.0), room), if g.is_merge { st.merge } else { st.subject })
+    }
+    v.text_box("author", fit(mut v, c.author, font_sans(13.0), AUTHOR_W), .Fixed { pt: AUTHOR_W }, .Hug, st.author)
+    v.text_box("age", vein_core.age_label(s.locale, s.now_s, c.timestamp), .Fixed { pt: AGE_W }, .Hug, st.age)
+    // `git` makes the short name longer in large repositories; the column holds eight.
+    v.text_box("hash", c.short_oid[0..std.num.min(c.short_oid.len(), 8)], .Fixed { pt: HASH_W }, .Hug, st.hash)
+}
+
+/// Draws the label of a Branch or tag and returns its width.
+priv fn draw_ref(label: vein_core.RefLabel, lane: u32, key: u64, mut v: ui.View<Msg>) -> f32 {
+    let head = label.kind == .Head
+    let color = if head || label.kind == .Local { COLOR_TEXT } else { COLOR_MUTED }
+    let pill = v.style(ui.Style { bg: .Some(rgb(if head { COLOR_CRIMSON } else { COLOR_ELEVATED })), radius: 9.0, pad: ui.Insets.xy(7.0, 0.0) })
+    let text = ink(mut v, color, font_medium(12.0))
+    let name = fit(mut v, label.name, font_medium(12.0), 220.0)
+    v.row_at("ref", key, ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, gap: 4.0, style: pill }) { mut v =>
+        match label.kind {
+            .Head => draw_icon(mut v, "i", .Check, 12.0, COLOR_TEXT)
+            .Local => draw_icon(mut v, "i", .Dot, 12.0, lane)
+            .Remote => draw_icon(mut v, "i", .Cloud, 12.0, COLOR_MUTED)
+            .Tag => draw_icon(mut v, "i", .Tag, 12.0, COLOR_MUTED)
+        }
+        v.text("t", name, text)
+    }
+    v.measure_text(name, font_medium(12.0)) + 30.0
+}
+
+/// One line between the node of a row and the next, as the part that falls in the canvas.
+/// It changes Lane near the end it comes from or goes to, and is straight the rest of the way.
+priv fn draw_link(mut c: ui.canvas.Ctx, e: vein_core.GraphEdge, step: f32, y0: f32, pending: bool) {
+    let x0 = LANE_X + e.from_lane.to_f32() * step
+    let x1 = LANE_X + e.to_lane.to_f32() * step
+    let y1 = y0 + GRAPH_ROW_H
+    let color = rgb(lane_color_hex(e.color_idx, e.is_current))
+    let a = ui.canvas.Pt { x: x0, y: y0 }
+    let z = ui.canvas.Pt { x: x1, y: y1 }
+    if pending {
+        c.line(a, z, ui.canvas.StrokeStyle { width: 2.0, ink: color, dash_period: 6.0, dash_duty: 0.5 })
+        return
+    }
+    if e.is_current { c.line(a, z, ui.canvas.StrokeStyle { width: 11.0, ink: rgba(COLOR_CURRENT_LANE, 0.2) }) }
+    let st = ui.canvas.StrokeStyle { width: if e.is_current { 4.0 } else { 2.0 }, ink: color }
+    if x0 == x1 {
+        c.line(a, z, st)
+    } else {
+        c.cubic_bezier(a, ui.canvas.Pt { x: x0, y: y0 + GRAPH_ROW_H * 0.75 }, ui.canvas.Pt { x: x1, y: y1 - GRAPH_ROW_H * 0.75 }, z, st)
+    }
+}
+
+/// The Lanes of row `i`: the lower half of the lines from the row above, the upper half of those
+/// to the row below, and the commit's node.
+priv fn draw_lanes(rows: [vein_core.GraphRow], i: u64, step: f32, w: f32, bg: u32, mut v: ui.View<Msg>) {
+    v.canvas_static("lanes", ui.Size { w, h: GRAPH_ROW_H }) { mut c =>
+        let mid = GRAPH_ROW_H * 0.5
+        c.set_clip(ui.Rect.new(0.0, 0.0, w, GRAPH_ROW_H))
+        // Current Lane last, over the others.
+        for pass in 0..2 {
+            if i > 0 {
+                for e in rows[i - 1].links { if e.is_current == (pass == 1) { draw_link(mut c, e, step, mid - GRAPH_ROW_H, i == 1) } }
+            }
+            for e in rows[i].links { if e.is_current == (pass == 1) { draw_link(mut c, e, step, mid, i == 0) } }
+        }
+        let g = rows[i]
+        let x = LANE_X + g.lane.to_f32() * step
+        let color = rgb(lane_color_hex(g.color_idx, g.is_current))
+        if i == 0 {
+            disc(mut c, x, mid, 6.0, rgb(bg))
+            dashed_ring(mut c, x, mid, 5.0, ui.canvas.StrokeStyle { width: 2.0, ink: color })
+        } else if g.is_head {
+            disc(mut c, x, mid, 8.5, color)
+            disc(mut c, x, mid, 5.5, rgb(bg))
+            disc(mut c, x, mid, 2.6, rgb(COLOR_TEXT))
+        } else {
+            let r: f32 = if g.is_current { 5.0 } else { 4.5 }
+            disc(mut c, x, mid, r + 1.0, rgb(bg))
+            disc(mut c, x, mid, r - 1.0, color)
+        }
+    }
+    v.decorative()
 }

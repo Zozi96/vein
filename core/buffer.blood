@@ -1,9 +1,8 @@
 /// Multi-line UTF-8 text buffer and scrolling primitives evolved from the prototype.
 /// Fixes all prototype faults:
-/// 1. Fractional scroll accumulator (`ScrollState`) so slow trackpad deltas accumulate.
-/// 2. Display-width / measured-x column mapping so CJK and emoji click at the exact codepoint.
-/// 3. Drag-past-edge auto-scroll helper (`drag_scroll_step`).
-/// 4. Undo and redo stacks plus selection helpers.
+/// 1. Display-width / measured-x column mapping so CJK and emoji click at the exact codepoint.
+/// 2. Drag-past-edge auto-scroll helper (`drag_scroll_step`).
+/// 3. Undo and redo stacks plus selection helpers.
 namespace vein_core
 
 @derive(Copy, Eq)
@@ -17,24 +16,6 @@ pub struct Row {
 pub struct BufSnap {
     pub text: str,
     pub caret: u64,
-}
-
-/// Accumulates sub-row trackpad deltas so slow scrolling never stalls.
-@derive(Copy)
-pub struct ScrollState {
-    pub top: u64 = 0,
-    pub frac: f32 = 0.0,
-    pub x: f32 = 0.0,
-}
-
-pub fn ScrollState.apply_delta(mut sc: ScrollState, dy_rows: f32, dx: f32, total_rows: u64, visible_rows: u64, max_x: f32) {
-    let max_top: u64 = if total_rows > visible_rows { total_rows - visible_rows } else { 0 }
-    let pos = sc.top.to_f32() + sc.frac + dy_rows
-    let clamped = std.num.clamp(pos, 0.0, max_top.to_f32())
-    sc.top = clamped.to_u64()
-    sc.frac = clamped - sc.top.to_f32()
-    if sc.top >= max_top { sc.frac = 0.0 }
-    sc.x = std.num.clamp(sc.x + dx, 0.0, std.num.max(max_x, 0.0))
 }
 
 /// Returns rows per tick when dragging outside `[0, pane_height]`.
@@ -102,6 +83,9 @@ pub fn decode_codepoint(t: str, at: u64) -> u32 {
 
 /// Display cell width for a Unicode codepoint: 0 for combining marks, 2 for CJK/emoji, 1 otherwise.
 pub fn char_display_width(cp: u32) -> u64 {
+    // A tab is drawn as four spaces, and the `\r` of a CRLF line isn't drawn.
+    if cp == 9u32 { return 4 }
+    if cp == 13u32 { return 0 }
     // Combining marks and variation selectors / zero-width joiner.
     if cp == 0x200Du32 || (cp >= 0x0300u32 && cp <= 0x036Fu32) || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) {
         return 0

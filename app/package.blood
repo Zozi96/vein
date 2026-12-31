@@ -3,7 +3,7 @@ Package {
     name: "vein"
     version: "0.1.0"
     entry: "vein.main"
-    caps: [.Fs, .Process, .Env, .Clock, .Stdio]
+    caps: [.Fs, .Process, .Env, .Clock, .Stdio, .Scheduler]
     test_caps: [.Fs, .Process, .Env, .Clock, .Stdio]
     deps: [
         Dep { name: "vein_core", source: .Workspace, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }

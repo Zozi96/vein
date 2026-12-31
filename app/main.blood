@@ -9,9 +9,9 @@ priv fn make_sample_state() -> AppState {
     let s = AppState.new(cfg, .En)
     s.mock_mode = true
     let commits: Vec<vein_core.Commit> = [
-        vein_core.Commit { oid: "c3", short_oid: "c300001", parents: ["c1", "c2"], subject: "Merge feat/glow into main", body: "", author: "Vein", author_email: "dev@vein.local", timestamp: 100, date_short: "2026-12-30", refs: ["HEAD -> main"] },
-        vein_core.Commit { oid: "c2", short_oid: "c200002", parents: ["c1"], subject: "Add crimson Lane glow", body: "", author: "Vein", author_email: "dev@vein.local", timestamp: 90, date_short: "2026-12-30", refs: ["feat/glow"] },
-        vein_core.Commit { oid: "c1", short_oid: "c100003", parents: [], subject: "Initial commit", body: "", author: "Vein", author_email: "dev@vein.local", timestamp: 80, date_short: "2026-12-29", refs: ["v0.1.0"] },
+        vein_core.Commit { oid: "c3", short_oid: "c300001", parents: ["c1", "c2"], subject: "Merge feat/glow into main", body: "", author: "Vein", author_email: "dev@vein.local", timestamp: 100, date_short: "2026-12-30", refs: ["HEAD -> refs/heads/main"] },
+        vein_core.Commit { oid: "c2", short_oid: "c200002", parents: ["c1"], subject: "Add crimson Lane glow", body: "", author: "Vein", author_email: "dev@vein.local", timestamp: 90, date_short: "2026-12-30", refs: ["refs/heads/feat/glow"] },
+        vein_core.Commit { oid: "c1", short_oid: "c100003", parents: [], subject: "Initial commit", body: "", author: "Vein", author_email: "dev@vein.local", timestamp: 80, date_short: "2026-12-29", refs: ["tag: refs/tags/v0.1.0"] },
     ]
     let rows = vein_core.compute_graph(commits, "c3")
     let raw_diff = "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    println!(\"old\");\n+    println!(\"new\");\n+    println!(\"año\");\n }\n"
@@ -25,7 +25,7 @@ priv fn make_sample_state() -> AppState {
             vein_core.Branch { name: "feat/glow", full_ref: "refs/heads/feat/glow", target_oid: "c2", is_remote: false, is_head: false },
             vein_core.Branch { name: "origin/main", full_ref: "refs/remotes/origin/main", target_oid: "c3", is_remote: true, is_head: false },
         ],
-        tags: [vein_core.Tag { name: "v0.1.0", target_oid: "c1" }],
+        tags: [vein_core.Tag { name: "v0.1.0", target_oid: "c1", commit_oid: "c1" }],
         pending: vein_core.PendingChanges {
             branch_name: "main",
             head_oid: "c3",
@@ -35,9 +35,11 @@ priv fn make_sample_state() -> AppState {
             ],
         },
         selected_commit_idx: .Some(0),
-        selected_file_idx: .Some(0),
+        selected_path: "src/main.rs",
         current_diffs: diffs,
-        diff_buffer: vein_core.Buffer { text: "fn main() {\n    println!(\"new\");\n    println!(\"año\");\n}\n// 5\n// 6\n// 7\n// 8\n// 9\n// 10\n// 11\n// 12\n// 13\n// 14\n// 15\n// 16\n// 17\n// 18\n// 19\n// 20\n// 21\n// 22\n// 23\n// 24\n// 25\n// 26\n" },
+        diff_rows: diff_rows(diffs[0], .Unified),
+        remotes: [vein_core.Remote { name: "origin", fetch_url: "https://github.com/x/vein.git", push_url: "https://github.com/x/vein.git" }],
+        gh_loaded: true,
         gh_status: .Ready,
         prs: [vein_core.PullRequest { number: 1, title: "Dark theme polish", body: "", state: "OPEN", author: "zozi", head_ref: "feat/glow", base_ref: "main" }],
         issues: [vein_core.GhIssue { number: 2, title: "Improve CJK click hit testing", body: "", state: "OPEN", author: "zozi" }],
@@ -49,6 +51,7 @@ priv fn make_sample_state() -> AppState {
         active_conflict: .Some(vein_core.parse_conflict_markers("src/main.rs", "fn main() {\n<<<<<<< HEAD\n    old();\n=======\n    new();\n>>>>>>> feat\n}\n", "", "", "")),
     }
     s.tabs.push(move tab)
+    find_branch_rows(mut s.tabs[0])
     s
 }
 
@@ -75,14 +78,14 @@ priv fn self_check() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, 
     ok = ok && s.tabs[0].commit_composing == "´"
     on(mut s, .EditorInsert { text: "á" }, mut cmds)
     ok = ok && s.tabs[0].commit_composing.is_empty()
-    on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.4 }, mut cmds)
-    on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.4 }, mut cmds)
-    on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.4 }, mut cmds)
-    ok = ok && s.tabs[0].diff_scroll.top == 1
+    s.win_h = 300.0
+    on(mut s, .DiffScroll { dx: 0.0, dy: 8.0, max_x: 0.0 }, mut cmds)
+    on(mut s, .DiffScroll { dx: 0.0, dy: 8.0, max_x: 0.0 }, mut cmds)
+    ok = ok && s.tabs[0].diff_y == 16.0
+    s.win_h = 800.0
 
     // 4. Branch drag-and-drop opens menu instead of acting.
-    on(mut s, .BranchDragStart { name: "feat/glow" }, mut cmds)
-    on(mut s, .BranchDropOn { target: "main" }, mut cmds)
+    on(mut s, .BranchDropOn { source: "feat/glow", target: "main" }, mut cmds)
     ok = ok && (s.modal is .BranchDrop { .. })
 
     // 5. Render Command Palette, Rebase, Conflict Editor, and GitHub modals.
@@ -110,67 +113,110 @@ priv fn self_check() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, 
     }
 }
 
-priv fn run_desktop(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
-    let cfg_path = vein_core.config_path()
-    let cfg = vein_core.load_config(cfg_path)
-    let sys_loc = vein_core.detect_system_locale()
-    let s = AppState.new(cfg, sys_loc)
+priv fn run_desktop(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let cfg = vein_core.load_config(vein_core.config_path())
+    let s = AppState.new(cfg, vein_core.detect_system_locale())
+    s.now_s = std.sys.Clock.wall().ns / 1_000_000_000
 
-    // Restore saved tabs (including submodules & worktrees) on launch.
-    let saved_tabs = s.config.tabs.clone()
-    let saved_active = s.config.active_tab
-    for i in 0..saved_tabs.len() {
-        open_repo_tab(mut s, saved_tabs[i].path, saved_tabs[i].kind)
-    }
-    if saved_active < s.tabs.len() {
-        s.active_tab = saved_active
-    }
-
-    // Handle CLI launch path (`vein .` or `vein <path>`).
-    if args.len() >= 1 && !args[0].is_empty() && !args[0].starts_with("--") {
-        let target = if args[0] == "." {
-            std.sys.Env.var_non_empty("PWD") ?? "."
-        } else {
-            args[0].clone()
-        }
-        open_repo_tab(mut s, target, .Repo)
+    // The tabs of last time. Only the one on screen is read now.
+    let asked = if args.len() >= 1 && !args[0].is_empty() && !args[0].starts_with("--") { args[0].clone() } else { "" }
+    for t in s.config.tabs.clone() { s.tabs.push(RepoTabState { tab: t.clone() }) }
+    let last = s.config.active_tab
+    if !asked.is_empty() {
+        open_repo_tab(mut s, if asked == "." { std.sys.Env.var_non_empty("PWD") ?? "." } else { asked }, .Repo)
+    } else if !s.tabs.is_empty() {
+        select_tab(mut s, std.num.min(last, s.tabs.len() - 1))
     }
 
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
-    defer r.close()
-    while r.next(mut s,
-        { _s, mut sh => sh.window(ui.app.MAIN, "Vein", 1280.0, 820.0) },
-        { _id, st, mut v => draw(st, mut v) },
-        { mut st, move m, mut c => on(mut st, move m, mut c) }) {
-        // Drain clipboard write requests.
-        if s.copy_req is .Some(txt) {
-            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(txt) }
-            s.copy_req = .None
-        }
-        // Drain clipboard paste requests.
-        if s.want_paste {
-            s.want_paste = false
-            let got = ""
-            let _ = r.with_window(ui.app.MAIN) { mut sh => got = sh.clipboard_read() ?? "" }
-            if !got.is_empty() {
-                let _ = r.send(mut s, ui.app.MAIN, .EditorPaste { text: move got }) { mut st, move m, mut c => on(mut st, move m, mut c) }
+    for (slot, spec) in font_specs() { r.font(slot, spec) }
+    // A thread can't read the environment of the process, so each one gets a copy.
+    let env = std.sys.Env.snapshot()
+    let todo = std.sync.Channel.unbounded<Job>()
+    let done = std.sync.Channel.unbounded<JobDone>()
+    scope {
+        // Two, so a slow network does not hold up reading the repository.
+        let a = fork { provide { std.sys.Env.Fixed(env.clone()) } { serve_jobs(todo, done) } }
+        let b = fork { provide { std.sys.Env.Fixed(env.clone()) } { serve_jobs(todo, done) } }
+        while r.next(mut s,
+            { st, mut sh =>
+                sh.window(ui.app.MAIN, "Vein", 1440.0, 900.0)
+                sh.on_change { info => .WindowChanged { h: info.h, focused: info.focused } }
+                if st.running > 0 { sh.every("jobs", std.time.millis(30), .Tick) }
+                // Changes made outside Vein.
+                sh.every("poll", std.time.seconds(3), .Poll)
+            },
+            { _id, st, mut v => draw(st, mut v) },
+            { mut st, move m, mut c => on(mut st, move m, mut c) }) {
+            serve_window(mut r, mut s)
+            for j in std.mem.replace(mut s.jobs, []) {
+                s.running += 1
+                let _ = todo.try_send(j.clone())
+            }
+            loop {
+                let ready = done.try_recv()
+                match move ready {
+                    .Ok(d) => { finish(mut s, move d); r.invalidate(ui.app.MAIN) }
+                    .Err(_) => break
+                }
             }
         }
-        // Periodic 10-minute background fetch (active tab only, toggleable).
-        let now = std.perf.now_ns()
-        if s.config.bg_fetch_enabled && now >= s.last_tick_ns + 30_000_000_000 {
-            let _ = r.send(mut s, ui.app.MAIN, .BackgroundTick { now_ns: now }) { mut st, move m, mut c => on(mut st, move m, mut c) }
+        r.close()
+        // A push already on its way finishes before the process does.
+        std.sync.Channel.close(todo)
+        a.join_ok()
+        b.join_ok()
+    }
+    std.sync.Channel.release(move todo)
+    std.sync.Channel.release(move done)
+    0
+}
+
+/// Runs jobs until the window closes `todo`.
+priv fn serve_jobs(todo: std.sync.Channel<Job>, done: std.sync.Channel<JobDone>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    loop {
+        let job = todo.recv() catch { std.sync.ChannelClosed => return }
+        let _ = done.try_send(run_job(job))
+    }
+}
+
+/// What the window does between frames: clipboard, clock, notices that expire and the fetch
+/// every ten minutes.
+priv fn serve_window(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: AppState) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    if s.copy_req is .Some(txt) {
+        let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(txt) }
+        s.copy_req = .None
+    }
+    if s.want_paste {
+        s.want_paste = false
+        let got = ""
+        let _ = r.with_window(ui.app.MAIN) { mut sh => got = sh.clipboard_read() ?? "" }
+        let secret = s.paste_secret
+        s.paste_secret = false
+        if !got.is_empty() {
+            let _ = r.send(mut s, ui.app.MAIN, if secret { .TypeSecret { text: got.trim().clone() } } else { .EditorPaste { text: got } }) { mut st, move m, mut c => on(mut st, move m, mut c) }
         }
     }
-    0
+    let now = std.perf.now_ns()
+    s.now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    if !s.notice.is_empty() && now >= s.notice_ns + 5_000_000_000 {
+        s.notice = ""
+        r.invalidate(ui.app.MAIN)
+    }
+    if now >= s.last_tick_ns + 30_000_000_000 {
+        let _ = r.send(mut s, ui.app.MAIN, .BackgroundTick { now_ns: now }) { mut st, move m, mut c => on(mut st, move m, mut c) }
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() == 3 && args[0] == "--check" {
+        return provide { ui.WindowHost, ui.desktop.Host.Memory } { gpu_check(args[1], args[2])? }
+    }
     if args.len() >= 1 && args[0] == "--check" {
         return provide { ui.desktop.Host.Memory } { self_check()? }
     }
-    provide { ui.WindowHost, ui.desktop.DesktopSys } {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, std.tasks.PoolTasks } {
         provide { ui.desktop.Host.Live } {
             run_desktop(args)
         }

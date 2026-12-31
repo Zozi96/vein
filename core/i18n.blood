@@ -169,8 +169,9 @@ pub fn resolve_locale(pref: Locale, lang_env: str) -> Locale {
     }
 }
 
-/// Detects the active system locale from the environment.
-pub fn detect_system_locale() -> Locale needs { std.sys.Env } {
+/// Detects the active system locale from the environment, or from macOS when the app was opened
+/// from Finder and has none of these variables.
+pub fn detect_system_locale() -> Locale needs { std.sys.Env, std.sys.Process } {
     if std.sys.Env.var_non_empty("LC_ALL") is .Some(v) {
         return resolve_locale(.System, v)
     }
@@ -180,7 +181,23 @@ pub fn detect_system_locale() -> Locale needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("LANG") is .Some(v) {
         return resolve_locale(.System, v)
     }
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.Command {
+            program: "/usr/bin/defaults",
+            args: ["read", "-g", "AppleLocale"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Null,
+            timeout_ns: 2_000_000_000,
+        }
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) { return resolve_locale(.System, out.stdout) }
+    }
     .En
+}
+
+/// A text used in one place only, in the language of the interface.
+pub fn either(loc: Locale, en: str, es: str) -> str {
+    if loc is .Es { es.clone() } else { en.clone() }
 }
 
 /// Translates a UI key in English or Spanish while keeping Git nouns and commands in English.

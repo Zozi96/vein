@@ -1,108 +1,288 @@
-/// Left sidebar: Local & remote Branches (with drag-and-drop -> menu), Tags, Stashes,
-/// Submodules, Worktrees, and Git LFS indicator.
+/// The sidebar: Pending Changes, Branches by folder, remotes, GitHub, tags, stashes, worktrees
+/// and submodules. Every row has the same height, so a dragged Branch knows which row it is over.
 namespace vein
 
-priv fn matches_branch_filter(name: str, filter: str) -> bool {
-    let f = filter.trim()
-    if f.is_empty() { return true }
-    let n_low = ""
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        if c >= 'A' && c <= 'Z' { n_low.push_byte(c + 32) } else { n_low.push_byte(c) }
+priv const SECTION_GAP: f32 = 8.0
+/// With more Branches than this the sidebar offers a filter.
+priv const FILTER_FROM: u64 = 12
+
+@derive(Copy, Eq)
+pub enum SideKind {
+    Pending,
+    Filter,
+    Section,
+    Folder,
+    Branch { ix: u64 },
+    Pr { ix: u64 },
+    Issue { ix: u64 },
+    Tag { ix: u64 },
+    Stash { ix: u64 },
+    Worktree { ix: u64 },
+    Submodule { ix: u64 },
+    Lfs,
+}
+
+@derive(Eq)
+pub struct SideRow {
+    pub kind: SideKind,
+    pub label: str,
+    /// Small text on the right.
+    pub note: str = "",
+    pub depth: u64 = 0,
+    pub open: bool = false,
+    /// Names the group that a section or folder opens and closes.
+    pub key: str = "",
+    /// Distance from the first row.
+    pub y: f32 = 0.0,
+}
+
+/// Whether a group is open. Some start closed; a click turns either kind around.
+priv fn is_open(s: AppState, key: str) -> bool {
+    let closed = key == "issues" || key == "tags" || key == "submodules" || key.starts_with("remote:")
+    closed == s.toggled.contains(key)
+}
+
+priv fn section(s: AppState, mut rows: Vec<SideRow>, key: str, label: str, count: u64) -> bool {
+    let open = is_open(s, key)
+    rows.push(SideRow { kind: .Section, label: label.clone(), note: "$count", open, key: key.clone() })
+    open
+}
+
+/// Branches of one group with their prefixes ("feature/x") as folders. `skip` bytes of each name,
+/// the remote's, are left out.
+priv fn branch_rows(s: AppState, tab: RepoTabState, mut rows: Vec<SideRow>, ixs: [u64], group: str, skip: u64, depth: u64) {
+    let filtering = !tab.branch_filter.trim().is_empty()
+    let done: Vec<str> = []
+    for i in ixs {
+        let name = tab.branches[i].name[skip..tab.branches[i].name.len()].clone()
+        let cut = name.find("/") catch { NotFound => 0 }
+        if cut == 0 || filtering {
+            rows.push(SideRow { kind: .Branch { ix: i }, label: name, note: track_note(tab.branches[i]), depth })
+            continue
+        }
+        let folder = name[0..cut].clone()
+        if done.contains(folder) { continue }
+        done.push(folder.clone())
+        let key = "$group/$folder"
+        let open = is_open(s, key)
+        rows.push(SideRow { kind: .Folder, label: folder.clone(), open, key, depth })
+        if !open { continue }
+        for j in ixs {
+            let other = tab.branches[j].name[skip..tab.branches[j].name.len()].clone()
+            if other.starts_with("$folder/") {
+                rows.push(SideRow { kind: .Branch { ix: j }, label: other[(cut + 1)..other.len()].clone(), note: track_note(tab.branches[j]), depth: depth + 1 })
+            }
+        }
     }
-    let f_low = ""
-    for i in 0..f.len() {
-        let c = f.byte(i)
-        if c >= 'A' && c <= 'Z' { f_low.push_byte(c + 32) } else { f_low.push_byte(c) }
+}
+
+priv fn track_note(b: vein_core.Branch) -> str {
+    let up = if b.ahead > 0 { "↑${b.ahead}" } else { "" }
+    let down = if b.behind > 0 { "↓${b.behind}" } else { "" }
+    if up.is_empty() || down.is_empty() { "$up$down" } else { "$up $down" }
+}
+
+/// Everything the sidebar shows, from top to bottom.
+pub fn side_rows(s: AppState, tab: RepoTabState) -> Vec<SideRow> {
+    let loc = s.locale
+    let rows: Vec<SideRow> = []
+    let files = tab.pending.files.len()
+    rows.push(SideRow { kind: .Pending, label: vein_core.tr(loc, .PanePendingChanges), note: if files > 0 { "$files" } else { "" } })
+
+    let want = std.text.lower(tab.branch_filter.trim())
+    let local: Vec<u64> = []
+    let locals: u64 = 0
+    for i in 0..tab.branches.len() {
+        if tab.branches[i].is_remote { continue }
+        locals += 1
+        if !want.is_empty() && !std.text.lower(tab.branches[i].name).contains(want) { continue }
+        local.push(i)
     }
-    n_low.contains(f_low)
+    if tab.branches.len() > FILTER_FROM { rows.push(SideRow { kind: .Filter, label: "" }) }
+    if section(s, mut rows, "branches", vein_core.tr(loc, .SectionBranches), locals) { branch_rows(s, tab, mut rows, local, "local", 0, 0) }
+
+    if section(s, mut rows, "remotes", "Remotes", tab.remotes.len()) {
+        for r in tab.remotes {
+            let prefix = "${r.name}/"
+            let ixs: Vec<u64> = []
+            for i in 0..tab.branches.len() {
+                let b = tab.branches[i]
+                if b.is_remote && b.name.starts_with(prefix) && (want.is_empty() || std.text.lower(b.name).contains(want)) { ixs.push(i) }
+            }
+            let key = "remote:${r.name}"
+            let open = is_open(s, key) || !want.is_empty()
+            rows.push(SideRow { kind: .Folder, label: r.name.clone(), note: "${ixs.len()}", open, key: key.clone() })
+            if open { branch_rows(s, tab, mut rows, ixs, key, prefix.len(), 1) }
+        }
+    }
+    if tab.gh_loaded && tab.gh_status == .Ready {
+        if section(s, mut rows, "prs", vein_core.tr(loc, .GitHubPullRequests), tab.prs.len()) {
+            for i in 0..tab.prs.len() { rows.push(SideRow { kind: .Pr { ix: i }, label: "#${tab.prs[i].number} ${tab.prs[i].title}", note: checks_note(loc, tab.prs[i]) }) }
+        }
+        if section(s, mut rows, "issues", vein_core.tr(loc, .GitHubIssues), tab.issues.len()) {
+            for i in 0..tab.issues.len() { rows.push(SideRow { kind: .Issue { ix: i }, label: "#${tab.issues[i].number} ${tab.issues[i].title}" }) }
+        }
+    }
+    if !tab.tags.is_empty() && section(s, mut rows, "tags", vein_core.tr(loc, .SectionTags), tab.tags.len()) {
+        for i in 0..tab.tags.len() { rows.push(SideRow { kind: .Tag { ix: i }, label: tab.tags[i].name.clone() }) }
+    }
+    if !tab.stashes.is_empty() && section(s, mut rows, "stashes", vein_core.tr(loc, .SectionStashes), tab.stashes.len()) {
+        for i in 0..tab.stashes.len() { rows.push(SideRow { kind: .Stash { ix: i }, label: tab.stashes[i].message.clone() }) }
+    }
+    // The main one is the repository itself.
+    if tab.worktrees.len() > 1 && section(s, mut rows, "worktrees", vein_core.tr(loc, .SectionWorktrees), tab.worktrees.len() - 1) {
+        for i in 0..tab.worktrees.len() {
+            if !tab.worktrees[i].is_main { rows.push(SideRow { kind: .Worktree { ix: i }, label: vein_core.repo_display_name(tab.worktrees[i].path) }) }
+        }
+    }
+    if !tab.submodules.is_empty() && section(s, mut rows, "submodules", vein_core.tr(loc, .SectionSubmodules), tab.submodules.len()) {
+        for i in 0..tab.submodules.len() { rows.push(SideRow { kind: .Submodule { ix: i }, label: tab.submodules[i].name.clone(), note: tab.submodules[i].status.clone() }) }
+    }
+    if !tab.lfs_files.is_empty() { rows.push(SideRow { kind: .Lfs, label: vein_core.tr(loc, .SectionLfs), note: "${tab.lfs_files.len()}" }) }
+
+    let y: f32 = 0.0
+    for i in 0..rows.len() {
+        if i > 0 && (rows[i].kind == .Section || rows[i].kind == .Lfs || rows[i].kind == .Filter) { y += SECTION_GAP }
+        rows[i].y = y
+        y += SIDE_ROW_H
+    }
+    rows
+}
+
+/// Checks of a pull request in two words: "passed", "failed" or "3 of 4".
+priv fn checks_note(loc: vein_core.Locale, pr: vein_core.PullRequest) -> str {
+    let total = pr.checks.len()
+    if total == 0 { return "" }
+    let done: u64 = 0
+    for c in pr.checks {
+        if c.conclusion == "FAILURE" || c.conclusion == "ERROR" { return vein_core.either(loc, "failed", "falló") }
+        if !c.conclusion.is_empty() { done += 1 }
+    }
+    if done == total { vein_core.either(loc, "passed", "pasó") } else { vein_core.either(loc, "$done of $total", "$done de $total") }
+}
+
+/// The Branch in the row at `y`, or "".
+pub fn branch_at(tab: RepoTabState, rows: [SideRow], y: f32) -> str {
+    for r in rows {
+        if r.kind is .Branch { ix } && y >= r.y && y < r.y + SIDE_ROW_H { return tab.branches[ix].name.clone() }
+    }
+    ""
+}
+
+/// Colour of the Lane where a Branch ends.
+priv fn branch_color(tab: RepoTabState, ix: u64) -> u32 {
+    if tab.branches[ix].is_head { return COLOR_CURRENT_LANE }
+    if ix < tab.branch_rows.len() && tab.branch_rows[ix] is .Some(row) && row + 1 < tab.graph_rows.len() {
+        let g = tab.graph_rows[row + 1]
+        return lane_color_hex(g.color_idx, g.is_current)
+    }
+    COLOR_DIM
 }
 
 pub fn draw_sidebar(s: AppState, tab: RepoTabState, mut v: ui.View<Msg>) {
-    let loc = s.locale
-    let st = v.style(panel_style(COLOR_SURFACE))
-    let hdr_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(11.0), pad: ui.Insets.xy(8.0, 4.0) })
-    let row_idle = v.style(ui.Style { bg: .Some(rgb(COLOR_SURFACE)), hover_bg: .Some(rgb(COLOR_HOVER)), color: .Some(rgb(COLOR_TEXT)), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), font: font_sans(12.0) })
-    let row_head = v.style(ui.Style { bg: .Some(rgb(0x36141Cu32)), border_w: 1.0, border: .Some(rgb(COLOR_CURRENT_LANE)), color: .Some(rgb(COLOR_TEXT)), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), font: font_sans(12.0) })
-    let mini_btn = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), hover_bg: .Some(rgb(COLOR_HOVER)), color: .Some(rgb(COLOR_MUTED)), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0), font: font_sans(10.0) })
-    let dim_st = v.style(ui.Style { color: .Some(rgb(COLOR_DIM)), font: font_sans(11.0), pad: ui.Insets.xy(8.0, 2.0) })
+    let side_st = v.style(ui.Style { bg: .Some(rgb(COLOR_DEEP)), clip_children: true })
+    let row_st = v.style(ui.Style { radius: 5.0, hover_bg: .Some(rgb(COLOR_SURFACE)), clip_children: true })
+    let on_st = v.style(ui.Style { radius: 5.0, bg: .Some(rgb(COLOR_ELEVATED)), clip_children: true })
+    let drop_st = v.style(ui.Style { radius: 5.0, bg: .Some(rgb(COLOR_SELECTION_BG)), border_w: 1.0, border: .Some(rgb(COLOR_CURRENT_LANE)), clip_children: true })
+    let text = ink(mut v, COLOR_TEXT, font_sans(13.0))
+    let bold = ink(mut v, COLOR_TEXT, font_bold(13.0))
+    let head = ink(mut v, COLOR_DIM, font_medium(12.0))
+    let note = ink(mut v, COLOR_DIM, font_sans(12.0))
+    let rows = side_rows(s, tab)
 
-    v.scroll("sidebar", ui.Box { w: .Fixed { pt: 230.0 }, h: .Fill, gap: 6.0, pad: ui.Insets.all(6.0), style: st }) { mut v =>
-        v.field("branch_filter", vein_core.tr(loc, .SearchBranches), tab.branch_filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 } }) { move t => .SetBranchFilter { text: move t } }
+    v.row("side_wrap", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill }) { mut v =>
+        v.scroll("sidebar", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(8.0, 10.0), style: side_st }) { mut v =>
+            let y: f32 = 0.0
+            for i in 0..rows.len() {
+                let r = rows[i]
+                if r.y > y { v.spacer("gap_$i", .Fill, .Fixed { pt: r.y - y }) }
+                y = r.y + SIDE_ROW_H
+                if r.kind == .Filter {
+                    let spec = field_spec(mut v, tab.branch_filter, SIDE_ROW_H)
+                    v.field("branch_filter", vein_core.tr(s.locale, .SearchBranches), tab.branch_filter, spec) { move t => .SetBranchFilter { text: move t } }
+                    continue
+                }
+                let on = match r.kind {
+                    .Pending => tab.right_mode == .PendingChanges
+                    .Branch { ix } => tab.branches[ix].is_head && tab.right_mode == .CommitDetails
+                    _ => false
+                }
+                let over = !tab.drag_target.is_empty() && (r.kind is .Branch { ix } && tab.branches[ix].name == tab.drag_target)
+                let bold_row = r.kind == .Pending || (r.kind is .Branch { ix } && tab.branches[ix].is_head)
+                let is_section = r.kind == .Section
+                let left: f32 = if is_section { 4.0 } else { 10.0 + r.depth.to_f32() * 16.0 }
+                let font = if bold_row { font_bold(13.0) } else { font_sans(13.0) }
+                v.row_at("side", i, ui.Box { w: .Fill, h: .Fixed { pt: SIDE_ROW_H }, align: .Center, gap: if is_section { 4.0 } else { 8.0 }, pad: ui.Insets { left, top: 0.0, right: 10.0, bottom: 0.0 }, style: if over { drop_st } else if on { on_st } else { row_st } }) { mut v =>
+                    draw_side_icon(tab, r, mut v)
+                    let note_w = if r.note.is_empty() { 0.0 } else { v.measure_text(r.note, font_sans(12.0)) + 8.0 }
+                    let room = SIDEBAR_W - 16.0 - left - 10.0 - 24.0 - note_w
+                    v.text_box("label", fit(mut v, r.label, font, room), .Fill, .Hug, if is_section { head } else if bold_row { bold } else { text })
+                    if !r.note.is_empty() { v.text("note", r.note, note) }
+                }
+                let said = if r.note.is_empty() { r.label.clone() } else { "${r.label}, ${r.note}" }
+                attach_side_actions(tab, rows, r, mut v)
+                v.describe_label(said)
+            }
+        }
+        rule(mut v, "side_rule", .Fixed { pt: 1.0 }, .Fill)
+    }
+}
 
-        // Local Branches
-        v.text("hdr_branches", vein_core.tr(loc, .SectionBranches), hdr_st)
-        for i in 0..tab.branches.len() {
-            let b = tab.branches[i]
-            if b.is_remote || !matches_branch_filter(b.name, tab.branch_filter) { continue }
-            let ab = if b.ahead > 0 || b.behind > 0 { " ↑${b.ahead}↓${b.behind}" } else { "" }
-            let label = if b.is_head { "● ${b.name}$ab" } else { "  ${b.name}$ab" }
-            let rst = if b.is_head { row_head } else { row_idle }
-            v.row_at("lbr", i, ui.Box { w: .Fill, align: .Center, gap: 3.0 }) { mut v =>
-                v.button_styled("chk", label, rst, .CheckoutBranch { name: b.name.clone() })
-                if !b.is_head {
-                    // Drag start / drop target opens Branch menu (never acts directly).
-                    v.button_styled("act", "⋯", mini_btn, .BranchDragStart { name: b.name.clone() })
-                    v.button_styled("drp", "↘", mini_btn, .BranchDropOn { target: b.name.clone() })
+priv fn draw_side_icon(tab: RepoTabState, r: SideRow, mut v: ui.View<Msg>) {
+    match r.kind {
+        .Pending => draw_icon(mut v, "icon", .Pending, 16.0, COLOR_CURRENT_LANE)
+        .Section => draw_icon(mut v, "icon", if r.open { .Down } else { .Right }, 14.0, COLOR_DIM)
+        .Folder => draw_icon(mut v, "icon", if r.key.starts_with("remote:") && !r.key.contains("/") { .Cloud } else { .Folder }, 16.0, COLOR_DIM)
+        .Branch { ix } => draw_icon(mut v, "icon", .Dot, 16.0, branch_color(tab, ix))
+        .Pr { ix } => {
+            let c = tab.prs[ix].checks
+            let bad = false
+            let all = !c.is_empty()
+            for k in c {
+                if k.conclusion == "FAILURE" || k.conclusion == "ERROR" { bad = true }
+                if k.conclusion.is_empty() { all = false }
+            }
+            draw_icon(mut v, "icon", .PullRequest, 16.0, if bad { COLOR_REMOVED } else if all { COLOR_ADDED } else { COLOR_MODIFIED })
+        }
+        .Issue { .. } => draw_icon(mut v, "icon", .Issue, 16.0, COLOR_DIM)
+        .Tag { .. } => draw_icon(mut v, "icon", .Tag, 16.0, COLOR_DIM)
+        .Stash { .. } => draw_icon(mut v, "icon", .Stash, 16.0, COLOR_DIM)
+        .Worktree { .. } | .Submodule { .. } | .Lfs => draw_icon(mut v, "icon", .Folder, 16.0, COLOR_DIM)
+        .Filter => {}
+    }
+}
+
+/// What a click, a right click and a drag do on the row just drawn.
+priv fn attach_side_actions(tab: RepoTabState, rows: Vec<SideRow>, r: SideRow, mut v: ui.View<Msg>) {
+    match r.kind {
+        .Pending => v.on_click(.SelectPending)
+        .Section | .Folder => v.on_click(.ToggleGroup { key: r.key.clone() })
+        .Branch { ix } => {
+            let b = tab.branches[ix]
+            v.on_click(.ClickBranch { name: b.name.clone(), oid: b.target_oid.clone() })
+            v.on_right_click(.OpenModal { modal: .BranchMenu { name: b.name.clone(), remote: b.is_remote } })
+            v.on_drag { e =>
+                // The rows are all as high as this one, which starts at `rect.y`.
+                let over = branch_at(tab, rows, r.y + e.y - e.rect.y)
+                let far = e.dx * e.dx + e.dy * e.dy > 25.0
+                match e.kind {
+                    .Start => .None
+                    .Move => if far { .Some(.BranchDragOver { source: b.name.clone(), target: if over == b.name { "" } else { over } }) } else { .None }
+                    .End => .Some(.BranchDropOn { source: b.name.clone(), target: over })
+                    .Cancel => .Some(.BranchDragOver { source: "", target: "" })
                 }
             }
         }
-
-        // Remote Branches
-        v.text("hdr_rbranches", vein_core.tr(loc, .SectionRemoteBranches), hdr_st)
-        for i in 0..tab.branches.len() {
-            let b = tab.branches[i]
-            if !b.is_remote || !matches_branch_filter(b.name, tab.branch_filter) { continue }
-            v.button_styled("rbr_$i", b.name, row_idle, .CheckoutBranch { name: b.name.clone() })
+        .Pr { ix } => v.on_click(.SelectPr { number: tab.prs[ix].number })
+        .Issue { ix } => v.on_click(.SelectIssue { number: tab.issues[ix].number })
+        .Tag { ix } => {
+            v.on_click(.RevealCommit { oid: tab.tags[ix].commit_oid.clone() })
+            v.on_right_click(.OpenModal { modal: .TagMenu { name: tab.tags[ix].name.clone() } })
         }
-
-        // Tags
-        v.text("hdr_tags", vein_core.tr(loc, .SectionTags), hdr_st)
-        if tab.tags.is_empty() {
-            v.text("no_tags", "—", dim_st)
-        } else {
-            for i in 0..tab.tags.len() {
-                let t = tab.tags[i]
-                v.button_styled("tag_$i", "◇ ${t.name}", row_idle, .Noop)
-            }
-        }
-
-        // Stashes
-        v.text("hdr_stash", vein_core.tr(loc, .SectionStashes), hdr_st)
-        for i in 0..tab.stashes.len() {
-            let st_entry = tab.stashes[i]
-            v.row_at("sth", i, ui.Box { w: .Fill, align: .Center, gap: 3.0 }) { mut v =>
-                v.text("msg", st_entry.message, dim_st)
-                v.button_styled("pop", "pop", mini_btn, .StashPop { reference: st_entry.reference.clone() })
-            }
-        }
-
-        // Submodules (open in own tab)
-        v.text("hdr_sub", vein_core.tr(loc, .SectionSubmodules), hdr_st)
-        if !tab.submodules.is_empty() {
-            v.button_styled("sub_upd", vein_core.tr(loc, .SubmoduleUpdate), mini_btn, .UpdateSubmodules)
-            for i in 0..tab.submodules.len() {
-                let sm = tab.submodules[i]
-                v.button_styled("sub_$i", "${sm.name} (${sm.status})", row_idle, .OpenSubmoduleTab { path: std.path.join(tab.tab.path, sm.path) })
-            }
-        }
-
-        // Worktrees (open in own tab)
-        v.text("hdr_wt", vein_core.tr(loc, .SectionWorktrees), hdr_st)
-        v.button_styled("wt_add", "+ ${vein_core.tr(loc, .WorktreeAdd)}", mini_btn, .OpenModal { modal: .AddWorktree })
-        for i in 0..tab.worktrees.len() {
-            let wt = tab.worktrees[i]
-            let label = if wt.branch.is_empty() { vein_core.repo_display_name(wt.path) } else { wt.branch.clone() }
-            v.button_styled("wt_$i", label, row_idle, .OpenWorktreeTab { path: wt.path.clone() })
-        }
-
-        // Git LFS indicator
-        if s.lfs_installed || !tab.lfs_files.is_empty() {
-            v.text("hdr_lfs", "${vein_core.tr(loc, .SectionLfs)} (${tab.lfs_files.len()})", hdr_st)
-            v.row("lfs_btns", ui.Box { gap: 4.0 }) { mut v =>
-                v.button_styled("lfs_f", vein_core.tr(loc, .LfsFetch), mini_btn, .LfsFetch)
-                v.button_styled("lfs_p", vein_core.tr(loc, .LfsPull), mini_btn, .LfsPull)
-            }
-        }
+        .Stash { ix } => v.on_click(.OpenModal { modal: .StashMenu { reference: tab.stashes[ix].reference.clone(), message: tab.stashes[ix].message.clone() } })
+        .Worktree { ix } => v.on_click(.OpenWorktreeTab { path: tab.worktrees[ix].path.clone() })
+        .Submodule { ix } => v.on_click(.OpenSubmoduleTab { path: std.path.join(tab.tab.path, tab.submodules[ix].path) })
+        .Lfs => v.on_click(.LfsPull)
+        .Filter => {}
     }
 }

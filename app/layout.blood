@@ -1,0 +1,30 @@
+/// Sizes shared by drawing and scrolling, in points.
+namespace vein
+
+pub const TAB_BAR_H: f32 = 40.0
+pub const TOOLBAR_H: f32 = 48.0
+pub const GRAPH_HEAD_H: f32 = 28.0
+pub const GRAPH_ROW_H: f32 = 26.0
+pub const DIFF_HEAD_H: f32 = 36.0
+pub const SPLIT_H: f32 = 5.0
+pub const SIDEBAR_W: f32 = 232.0
+pub const RIGHT_W: f32 = 340.0
+pub const SIDE_ROW_H: f32 = 26.0
+pub const EDITOR_ROW_H: f32 = 18.0
+pub const EDITOR_PAD: f32 = 8.0
+pub const EDITOR_ROWS: u64 = 6
+
+/// Height of the Graph's rows in a window `win_h` high.
+pub fn graph_view_h(win_h: f32, split: f32) -> f32 {
+    let centre = std.num.max(win_h - TAB_BAR_H - TOOLBAR_H - SPLIT_H, 0.0)
+    std.num.clamp(centre * split, 120.0, std.num.max(centre - 140.0, 120.0)) - GRAPH_HEAD_H
+}
+
+pub fn diff_view_h(win_h: f32, split: f32) -> f32 {
+    std.num.max(win_h - TAB_BAR_H - TOOLBAR_H - SPLIT_H - GRAPH_HEAD_H - graph_view_h(win_h, split) - DIFF_HEAD_H, 0.0)
+}
+
+/// `y` kept inside content `content_h` high seen through `view_h`.
+pub fn clamp_scroll(y: f32, content_h: f32, view_h: f32) -> f32 {
+    std.num.clamp(y, 0.0, std.num.max(content_h - view_h, 0.0))
+}

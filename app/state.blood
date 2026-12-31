@@ -3,9 +3,16 @@ namespace vein
 
 pub struct RepoTabState {
     pub tab: vein_core.RepoTab,
+    // What git says about the repository.
     pub commits: Vec<vein_core.Commit> = [],
+    /// Row 0 is Pending Changes; row `i + 1` is `commits[i]`.
     pub graph_rows: Vec<vein_core.GraphRow> = [],
+    pub history_key: str = "",
+    /// `commits` has the whole history, not just the first page.
+    pub history_full: bool = false,
     pub branches: Vec<vein_core.Branch> = [],
+    /// Where the tip of each of `branches` is in `commits`.
+    pub branch_rows: Vec<Option<u64>> = [],
     pub tags: Vec<vein_core.Tag> = [],
     pub remotes: Vec<vein_core.Remote> = [],
     pub stashes: Vec<vein_core.StashEntry> = [],
@@ -13,37 +20,65 @@ pub struct RepoTabState {
     pub worktrees: Vec<vein_core.Worktree> = [],
     pub lfs_files: Vec<vein_core.LfsFile> = [],
     pub pending: vein_core.PendingChanges = vein_core.PendingChanges {},
+    pub fetched_at: i64 = 0,
+    /// Counts the reads, so a slow background one can't undo a newer one.
+    pub epoch: u64 = 0,
+    // What is selected and shown.
+    pub right_mode: vein_core.RightPaneMode = .PendingChanges,
     pub selected_commit_idx: Option<u64> = .None,
-    pub selected_file_idx: Option<u64> = .None,
-    pub selected_file_staged: bool = false,
+    pub selected_path: str = "",
+    pub selected_staged: bool = false,
+    pub graph_y: f32 = 0.0,
+    pub branch_filter: str = "",
+    /// Files of the selected commit, or the one selected in Pending Changes.
     pub current_diffs: Vec<vein_core.FileDiff> = [],
-    pub selected_diff_lines: Vec<u64> = [],
-    pub selected_diff_hunk: u64 = 0,
+    pub diff_idx: u64 = 0,
+    pub diff_rows: Vec<DiffRow> = [],
+    pub diff_y: f32 = 0.0,
+    pub diff_x: f32 = 0.0,
+    /// Columns of the longest line.
+    pub diff_cols: u64 = 0,
+    pub diff_hunk: u64 = 0,
+    pub diff_lines: Vec<u64> = [],
+    /// One line for each of `diff_rows`, to select and copy text.
+    pub diff_buffer: vein_core.Buffer = vein_core.Buffer { wrap: 0 },
+    /// Side of a side-by-side diff that `diff_buffer` holds: `true` is the new file.
+    pub diff_right: bool = true,
     pub blame_lines: Vec<vein_core.BlameLine> = [],
     pub blame_active: bool = false,
-    pub right_mode: vein_core.RightPaneMode = .PendingChanges,
-    pub branch_filter: str = "",
-    pub commit_editor: vein_core.Buffer = vein_core.Buffer { wrap: 52 },
-    pub commit_composing: str = "",
-    pub amend: bool = false,
-    pub diff_buffer: vein_core.Buffer = vein_core.Buffer { wrap: 0 },
-    pub diff_scroll: vein_core.ScrollState = vein_core.ScrollState {},
-    pub graph_scroll: vein_core.ScrollState = vein_core.ScrollState {},
-    pub editor_focused: bool = false,
-    pub diff_focused: bool = false,
     pub pointer_down: bool = false,
+    // The commit being written.
+    pub summary: str = "",
+    pub commit_editor: vein_core.Buffer = vein_core.Buffer { wrap: 41 },
+    pub commit_composing: str = "",
+    /// First line of the description on screen, with the part of a line already scrolled.
+    pub editor_top: f32 = 0.0,
+    pub editor_focused: bool = false,
+    pub amend: bool = false,
     pub undo: vein_core.UndoStack = vein_core.UndoStack {},
     pub last_fetch_ns: u64 = 0,
-    pub drag_source_branch: Option<str> = .None,
+    pub drag_source: str = "",
+    pub drag_target: str = "",
     pub active_conflict: Option<vein_core.ConflictFile> = .None,
     pub rebase_onto: str = "",
     pub rebase_items: Vec<vein_core.RebaseItem> = [],
     pub gh_status: vein_core.GhStatus = .NotInstalled,
+    pub gh_loaded: bool = false,
     pub prs: Vec<vein_core.PullRequest> = [],
     pub issues: Vec<vein_core.GhIssue> = [],
-    pub selected_pr_idx: u64 = 0,
-    pub selected_issue_idx: u64 = 0,
+    pub selected_pr: u64 = 0,
+    pub selected_issue: u64 = 0,
     pub gh_show_issues: bool = false,
+}
+
+/// The diff on screen, if there is one.
+pub fn RepoTabState.shown_diff(t: RepoTabState) -> Option<view vein_core.FileDiff> {
+    t.current_diffs.get_view(t.diff_idx)
+}
+
+/// The Branch checked out, or "" on a detached HEAD.
+pub fn RepoTabState.current_branch(t: RepoTabState) -> str {
+    if t.pending.detached { "" } else { t.pending.branch_name.clone() }
 }
 
 @derive(Eq)
@@ -55,11 +90,21 @@ pub struct BranchDropMenu {
 @derive(Eq)
 pub enum PendingAuthRetry {
     None,
-    Fetch,
+    /// `asked` is false for the fetch in the background, which reports nothing.
+    Fetch { asked: bool },
     Pull { strategy: vein_core.PullStrategy },
     Push { remote: str, branch: str, force_with_lease: bool },
     DeleteRemoteBranch { remote: str, branch: str },
     Clone { url: str, dest: str },
+}
+
+@derive(Copy, Eq)
+pub enum BranchPick {
+    Checkout,
+    Merge,
+    RebaseOnto,
+    Delete,
+    DeleteRemote,
 }
 
 @derive(Eq)
@@ -72,6 +117,11 @@ pub enum Modal {
     RenameBranch { old_name: str },
     CreateTag,
     BranchDrop { menu: BranchDropMenu },
+    /// A list of Branches to do `action` with.
+    PickBranch { action: BranchPick },
+    BranchMenu { name: str, remote: bool },
+    TagMenu { name: str },
+    StashMenu { reference: str, message: str },
     ConfirmRemote { action: vein_core.ConfirmAction },
     PullStrategy,
     AskPass { prompt: str, retry: PendingAuthRetry },
@@ -97,8 +147,11 @@ pub struct AppState {
     /// Request slots drained by the Runner loop (which owns the window clipboard).
     pub copy_req: Option<str> = .None,
     pub want_paste: bool = false,
+    /// The paste is for the password dialog, not the commit message.
+    pub paste_secret: bool = false,
     /// Shared input buffers for dialogs/forms.
     pub palette_query: str = "",
+    pub palette_idx: u64 = 0,
     pub input_path: str = "",
     pub input_url: str = "",
     pub input_name: str = "",
@@ -107,9 +160,26 @@ pub struct AppState {
     pub input_secret: str = "",
     pub pull_remember: bool = false,
     pub last_tick_ns: u64 = 0,
+    /// Work for the background, sent by the window loop.
+    pub jobs: Vec<Job> = [],
+    /// Jobs sent and not answered yet.
+    pub running: u64 = 0,
+    /// Name of the remote operation in progress, or "".
+    pub busy: str = "",
+    pub notice_ns: u64 = 0,
+    pub last_click: str = "",
+    pub last_click_ns: u64 = 0,
+    /// Wall clock in Unix seconds, for ages.
+    pub now_s: i64 = 0,
+    /// Sidebar groups that are not in their usual state, open or closed.
+    pub toggled: Vec<str> = [],
+    pub win_h: f32 = 820.0,
+    pub win_focused: bool = true,
+    /// Share of the centre column that the Graph takes.
+    pub split: f32 = 0.42,
     pub mock_mode: bool = false,
-    pub git_version_error: str = "",
-    pub lfs_installed: bool = false,
+    /// `false` keeps tabs and settings out of the user's `config.json` (GPU check).
+    pub persist: bool = true,
 }
 
 @derive(Eq)
@@ -127,6 +197,13 @@ pub enum Msg {
     OpenSubmoduleTab { path: str },
     OpenWorktreeTab { path: str },
     RefreshActive,
+    /// Reads the active tab again in the background.
+    Poll,
+    Tick,
+    WindowChanged { h: f32, focused: bool },
+    ClearNotice,
+    ToggleGroup { key: str },
+    SetSplit { share: f32 },
     // Input fields
     SetPaletteQuery { text: str },
     SetInputPath { text: str },
@@ -134,12 +211,21 @@ pub enum Msg {
     SetInputName { text: str },
     SetInputTitle { text: str },
     SetInputBody { text: str },
-    SetInputSecret { text: str },
+    TypeSecret { text: str },
+    EraseSecret,
+    PasteSecret,
+    PalettePick { by: i64 },
+    PaletteRun,
     SetBranchFilter { text: str },
     TogglePullRemember,
     // Graph & Diff selection
     SelectCommit { idx: u64 },
-    SelectFile { idx: u64, staged: bool },
+    /// Selects the tip of a Branch or tag and brings it into view.
+    RevealCommit { oid: str },
+    MoveCommit { by: i64 },
+    SelectPending,
+    SelectFile { path: str, staged: bool },
+    SelectDiff { idx: u64 },
     SetDiffMode { mode: vein_core.DiffMode },
     ToggleBlame,
     SetRightMode { mode: vein_core.RightPaneMode },
@@ -153,6 +239,11 @@ pub enum Msg {
     ToggleDiffLineSelect { hunk_idx: u64, line_idx: u64 },
     StageSelectedLines { hunk_idx: u64 },
     UnstageSelectedLines { hunk_idx: u64 },
+    DiscardPart { hunk_idx: u64 },
+    SetSummary { text: str },
+    FocusDescription,
+    EditorFocus { on: bool },
+    CopyText { text: str },
     // Multi-line commit editor & diff buffer input
     EditorInsert { text: str },
     EditorPaste { text: str },
@@ -160,11 +251,14 @@ pub enum Msg {
     EditorPress { row: u64, rel_x: f32, cell_adv: f32, shift: bool, clicks: u32 },
     EditorDrag { row: u64, rel_x: f32, cell_adv: f32 },
     EditorKey { key: ui.KeyIn, mods: ui.Mods },
-    DiffPress { row: u64, rel_x: f32, cell_adv: f32, shift: bool, clicks: u32 },
-    DiffDrag { row: u64, rel_x: f32, cell_adv: f32, y: f32, pane_h: f32 },
-    DiffScroll { dx: f32, dy_rows: f32 },
+    /// `y` is from the top of the pane, and `rel_x` from the first column of text.
+    DiffPress { y: f32, rel_x: f32, cell_adv: f32, shift: bool, clicks: u32, right: bool },
+    DiffDrag { y: f32, rel_x: f32, cell_adv: f32 },
+    /// `max_x` is how far the longest line goes past the pane.
+    DiffScroll { dx: f32, dy: f32, max_x: f32 },
     DiffKey { key: ui.KeyIn, mods: ui.Mods },
-    GraphScroll { dy_rows: f32 },
+    GraphScroll { dy: f32 },
+    EditorScroll { dy: f32 },
     PointerRelease,
     // Commit, amend, discard (Snapshot), Undo
     ToggleAmend,
@@ -173,8 +267,13 @@ pub enum Msg {
     DiscardAll,
     UndoLast,
     // Branches, drag-and-drop menu, tags, stash, cherry-pick, revert
-    BranchDragStart { name: str },
-    BranchDropOn { target: str },
+    /// One click shows the Branch in the Graph; two in a row check it out.
+    ClickBranch { name: str, oid: str },
+    BranchDragOver { source: str, target: str },
+    BranchDropOn { source: str, target: str },
+    /// Merge or rebase of a Branch that may not be the current one: checks out what it needs first.
+    MergeInto { source: str, target: str },
+    RebaseOnto { source: str, target: str },
     CheckoutBranch { name: str },
     CreateBranchSubmit,
     RenameBranchSubmit { old_name: str },
@@ -205,6 +304,7 @@ pub enum Msg {
     RebaseMoveUp { idx: u64 },
     RebaseMoveDown { idx: u64 },
     RebaseCycleAction { idx: u64 },
+    RebaseMessage { idx: u64, text: str },
     RebaseExecute,
     RebaseContinue,
     RebaseAbort,
@@ -215,8 +315,8 @@ pub enum Msg {
     ConflictSaveResolved,
     // GitHub (gh CLI)
     OpenGitHub { show_issues: bool },
-    SelectPr { idx: u64 },
-    SelectIssue { idx: u64 },
+    SelectPr { number: u64 },
+    SelectIssue { number: u64 },
     CreatePrSubmit,
     CheckoutPr { number: u64 },
     ApprovePr { number: u64 },

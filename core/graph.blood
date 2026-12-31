@@ -1,11 +1,12 @@
-/// Graph and Lane layout engine.
-/// Assigns persistent Lane indices and colours to topologically ordered commits:
-/// - The active HEAD lineage is marked `is_current: true` (rendered thicker in `#E8304F` with glow).
-/// - A Lane keeps its colour index even after every Branch pointing at it is deleted.
+/// Graph and Lane layout.
+/// The first row is Pending Changes, drawn as a commit on top of HEAD; the rest are the commits
+/// in the order given. A Lane belongs to a line of commits, not to a Branch, so it keeps its
+/// colour after every Branch on it is deleted.
 namespace vein_core
 
 pub const LANE_PALETTE_SIZE: u64 = 10
 
+/// The commit a Lane is on its way to.
 @derive(Eq)
 priv struct LaneSlot {
     active: bool = false,
@@ -14,195 +15,93 @@ priv struct LaneSlot {
     is_current: bool = false,
 }
 
-priv fn find_lane_expecting(slots: Vec<LaneSlot>, oid: str) -> Option<u64> {
+priv fn lane_to(slots: [LaneSlot], oid: str) -> Option<u64> {
     for i in 0..slots.len() {
-        if slots[i].active && slots[i].expect_oid == oid {
-            return .Some(i)
-        }
+        if slots[i].active && slots[i].expect_oid == oid { return .Some(i) }
     }
     .None
 }
 
-priv fn alloc_lane(mut slots: Vec<LaneSlot>, oid: str, next_color: u64, is_current: bool) -> (u64, u64) {
+/// Puts `slot` in the leftmost free Lane.
+priv fn take_lane(mut slots: Vec<LaneSlot>, move slot: LaneSlot) -> u64 {
     for i in 0..slots.len() {
         if !slots[i].active {
-            slots[i] = LaneSlot { active: true, expect_oid: oid.clone(), color_idx: next_color % LANE_PALETTE_SIZE, is_current }
-            return (i, next_color + 1)
+            slots[i] = move slot
+            return i
         }
     }
-    let idx = slots.len()
-    slots.push(LaneSlot { active: true, expect_oid: oid.clone(), color_idx: next_color % LANE_PALETTE_SIZE, is_current })
-    (idx, next_color + 1)
+    slots.push(move slot)
+    slots.len() - 1
 }
 
-/// Computes `GraphRow` layout entries for `commits` (newest-first, as from `git log --topo-order`).
-/// `head_oid` marks the current HEAD lineage; empty string falls back to first commit.
+/// Lays out Pending Changes and `commits`, newest first. `head_oid` is the commit checked out,
+/// and its line of first parents is the current Lane; empty means there is none yet.
 pub fn compute_graph(commits: [Commit], head_oid: str) -> Vec<GraphRow> {
-    let rows: Vec<GraphRow> = []
-    if commits.is_empty() { return rows }
-
-    // Track which OIDs belong to HEAD's first-parent/reachable lineage so current Lane stays lit.
-    let current_target = if head_oid.is_empty() { commits[0].oid.clone() } else { head_oid.clone() }
-    let current_oids: Map<str, bool> = Map.new()
-    current_oids.insert(current_target, true)
-    for i in 0..commits.len() {
-        let c = commits[i]
-        if current_oids.get_view(c.oid) is .Some(_) {
-            if c.parents.len() > 0 {
-                current_oids.insert(c.parents[0].clone(), true)
-            }
-        }
-    }
-
+    // Colour 0 is the current Lane's.
+    let rows: Vec<GraphRow> = [GraphRow { lane: 0, color_idx: 0, is_current: true, is_head: false, is_merge: false, max_lanes: 1, links: [] }]
     let slots: Vec<LaneSlot> = []
-    let next_color: u64 = 1 // Reserve 0 for current Lane accent (#E8304F).
+    if !head_oid.is_empty() {
+        slots.push(LaneSlot { active: true, expect_oid: head_oid.clone(), color_idx: 0, is_current: true })
+        rows[0].links = [GraphEdge { from_lane: 0, to_lane: 0, color_idx: 0, is_current: true, is_merge: false }]
+    }
+    let next_color: u64 = 1
     let max_lanes: u64 = 1
 
     for i in 0..commits.len() {
         let c = commits[i]
-        let is_cur = current_oids.get_view(c.oid) is .Some(_)
-        let top_edges: Vec<GraphEdge> = []
-        let bottom_edges: Vec<GraphEdge> = []
-
-        // Snapshot incoming active lanes before updating slots.
-        let active_lanes: Vec<u64> = []
-        let active_colors: Vec<u64> = []
-        let active_current: Vec<bool> = []
-        for l in 0..slots.len() {
-            if slots[l].active {
-                active_lanes.push(l)
-                active_colors.push(slots[l].color_idx)
-                active_current.push(slots[l].is_current)
+        // The Lanes that were waiting for this commit end at its node.
+        let lane: Option<u64> = lane_to(slots, c.oid)
+        let at: u64 = 0
+        let color: u64 = 0
+        let current = false
+        if lane is .Some(l) {
+            at = l
+            color = slots[l].color_idx
+            current = slots[l].is_current
+            let above = rows.len() - 1
+            for e in 0..rows[above].links.len() {
+                let to = rows[above].links[e].to_lane
+                if to < slots.len() && slots[to].active && slots[to].expect_oid == c.oid { rows[above].links[e].to_lane = at }
             }
-        }
-
-        // Find primary lane expecting this commit (or allocate a new one for a branch tip/orphan).
-        let lane: u64 = 0
-        let lane_color: u64 = 0
-        let matched: Vec<u64> = []
-        for l in 0..slots.len() {
-            if slots[l].active && slots[l].expect_oid == c.oid {
-                matched.push(l)
-            }
-        }
-        if matched.len() > 0 {
-            lane = matched[0]
-            lane_color = slots[lane].color_idx
-            // Any additional lanes targeting this same commit merge into `lane` from above.
-            for m in 1..matched.len() {
-                let extra = matched[m]
-                top_edges.push(GraphEdge {
-                    from_lane: extra,
-                    to_lane: lane,
-                    color_idx: slots[extra].color_idx,
-                    is_current: slots[extra].is_current,
-                    is_merge: true,
-                })
-                slots[extra].active = false
-                slots[extra].expect_oid = ""
+            for k in 0..slots.len() {
+                if k != at && slots[k].active && slots[k].expect_oid == c.oid { slots[k] = LaneSlot {} }
             }
         } else {
-            let color_seed = if is_cur { 0 } else { next_color }
-            let (new_lane, nc) = alloc_lane(mut slots, c.oid, color_seed, is_cur)
-            lane = new_lane
-            lane_color = slots[lane].color_idx
-            if !is_cur { next_color = nc }
+            color = next_color
+            at = take_lane(mut slots, LaneSlot { active: true, color_idx: color })
+            next_color = if next_color + 1 < LANE_PALETTE_SIZE { next_color + 1 } else { 1 }
         }
 
-        if is_cur {
-            slots[lane].is_current = true
-            lane_color = 0
-        }
-
-        // Record vertical pass-through / merge-in top edge for `lane`.
-        if matched.len() > 0 {
-            top_edges.push(GraphEdge {
-                from_lane: lane,
-                to_lane: lane,
-                color_idx: lane_color,
-                is_current: is_cur,
-                is_merge: false,
-            })
-        }
-
-        // Connect commit to its parents.
-        if c.parents.len() == 0 {
-            slots[lane].active = false
-            slots[lane].expect_oid = ""
-        } else {
-            // First parent continues down the same Lane (preserving colour even with no Branch labels!).
-            let p0 = c.parents[0]
-            let p0_existing = find_lane_expecting(slots, p0)
-            if p0_existing is .Some(existing) && existing != lane {
-                bottom_edges.push(GraphEdge {
-                    from_lane: lane,
-                    to_lane: existing,
-                    color_idx: lane_color,
-                    is_current: is_cur,
-                    is_merge: false,
-                })
-                slots[lane].active = false
-                slots[lane].expect_oid = ""
-            } else {
-                slots[lane] = LaneSlot {
-                    active: true,
-                    expect_oid: p0.clone(),
-                    color_idx: lane_color,
-                    is_current: is_cur,
-                }
-                bottom_edges.push(GraphEdge {
-                    from_lane: lane,
-                    to_lane: lane,
-                    color_idx: lane_color,
-                    is_current: is_cur,
-                    is_merge: false,
-                })
+        let links: Vec<GraphEdge> = []
+        for k in 0..slots.len() {
+            if k != at && slots[k].active {
+                links.push(GraphEdge { from_lane: k, to_lane: k, color_idx: slots[k].color_idx, is_current: slots[k].is_current, is_merge: false })
             }
-
-            // Secondary parents (merges) spawn or join separate Lanes.
-            for pi in 1..c.parents.len() {
-                let p = c.parents[pi]
-                let target_existing = find_lane_expecting(slots, p)
-                if target_existing is .Some(existing) {
-                    bottom_edges.push(GraphEdge {
-                        from_lane: lane,
-                        to_lane: existing,
-                        color_idx: slots[existing].color_idx,
-                        is_current: slots[existing].is_current,
-                        is_merge: true,
-                    })
+        }
+        slots[at] = LaneSlot {}
+        for p in 0..c.parents.len() {
+            let parent = c.parents[p]
+            let found = lane_to(slots, parent)
+            if p == 0 {
+                // The first parent goes on in this Lane, unless another Lane already leads to it.
+                // The current Lane is never the one that gives way.
+                let gives_way = found is .Some(f) && !(current && !slots[f].is_current)
+                if gives_way && found is .Some(f) {
+                    links.push(GraphEdge { from_lane: at, to_lane: f, color_idx: color, is_current: current, is_merge: false })
                 } else {
-                    let (ml, nc2) = alloc_lane(mut slots, p, next_color, false)
-                    next_color = nc2
-                    bottom_edges.push(GraphEdge {
-                        from_lane: lane,
-                        to_lane: ml,
-                        color_idx: slots[ml].color_idx,
-                        is_current: false,
-                        is_merge: true,
-                    })
+                    slots[at] = LaneSlot { active: true, expect_oid: parent.clone(), color_idx: color, is_current: current }
+                    links.push(GraphEdge { from_lane: at, to_lane: at, color_idx: color, is_current: current, is_merge: false })
                 }
+            } else if found is .Some(f) {
+                links.push(GraphEdge { from_lane: at, to_lane: f, color_idx: slots[f].color_idx, is_current: false, is_merge: true })
+            } else {
+                let nl = take_lane(mut slots, LaneSlot { active: true, expect_oid: parent.clone(), color_idx: next_color })
+                links.push(GraphEdge { from_lane: at, to_lane: nl, color_idx: next_color, is_current: false, is_merge: true })
+                next_color = if next_color + 1 < LANE_PALETTE_SIZE { next_color + 1 } else { 1 }
             }
         }
-
-        if slots.len() > max_lanes {
-            max_lanes = slots.len()
-        }
-
-        rows.push(GraphRow {
-            commit_idx: i,
-            lane,
-            color_idx: lane_color,
-            is_current: is_cur,
-            is_merge: c.parents.len() > 1,
-            max_lanes,
-            active_lanes,
-            active_colors,
-            active_current,
-            top_edges,
-            bottom_edges,
-        })
+        max_lanes = std.num.max(max_lanes, slots.len())
+        rows.push(GraphRow { lane: at, color_idx: color, is_current: current, is_head: c.oid == head_oid, is_merge: c.parents.len() > 1, max_lanes, links: move links })
     }
-
     rows
 }

@@ -1,0 +1,91 @@
+/// One round of reads that gives a tab everything it shows of a repository.
+namespace vein_core
+
+/// Commits read with the rest, so the first rows never wait for the full history.
+pub const FIRST_PAGE: u64 = 500
+
+@derive(Eq)
+pub struct RepoData {
+    pub pending: PendingChanges = PendingChanges {},
+    pub branches: Vec<Branch> = [],
+    pub tags: Vec<Tag> = [],
+    pub remotes: Vec<Remote> = [],
+    pub stashes: Vec<StashEntry> = [],
+    pub worktrees: Vec<Worktree> = [],
+    pub submodules: Vec<Submodule> = [],
+    pub lfs_files: Vec<LfsFile> = [],
+    /// The newest `FIRST_PAGE` commits.
+    pub commits: Vec<Commit> = [],
+    /// When `git fetch` last ran, in Unix seconds; 0 if never.
+    pub fetched_at: i64 = 0,
+    /// Changes when HEAD, a Branch or a tag moves, so an equal key means an equal history.
+    pub history_key: str = "",
+}
+
+/// The history goes on past the first page.
+pub fn RepoData.has_more(d: RepoData) -> bool { d.commits.len() >= FIRST_PAGE }
+
+priv fn file_mentions(path: str, what: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.read_text(path) catch { _ => "" }).contains(what)
+}
+
+/// Reads the repository with its `git` commands running at the same time.
+pub fn read_repo(repo: str) -> RepoData needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    let a = run_git_reads(repo, [
+        status_args(),
+        ["rev-parse", "--absolute-git-dir"],
+        branches_args(),
+        tags_args(),
+        ["remote", "-v"],
+        stash_args(),
+        ["worktree", "list", "--porcelain"],
+        log_args(FIRST_PAGE),
+    ])?
+    if !a[0].ok { fail .GitFailed { command: "status", code: 1, stderr: repo.clone() } }
+    let d = RepoData {
+        pending: pending_from(a[0].out, a[1].out),
+        branches: parse_branches(a[2].out),
+        tags: parse_tags(a[3].out),
+        remotes: parse_remotes(a[4].out),
+        stashes: parse_stashes(a[5].out),
+        worktrees: parse_worktrees_porcelain(a[6].out),
+        commits: parse_log_output(a[7].out),
+    }
+    d.history_key = "${d.pending.head_oid}\n${a[2].out}${a[3].out}"
+    let fetch_head = std.sys.Fs.lstat(std.path.join(a[1].out.trim(), "FETCH_HEAD")) catch { _ => return finish_repo(repo, move d) }
+    d.fetched_at = fetch_head.modified.ns / 1_000_000_000
+    finish_repo(repo, move d)
+}
+
+priv fn finish_repo(repo: str, move d: RepoData) -> RepoData needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    // These two are slow, and most repositories have neither.
+    if std.sys.Fs.exists(std.path.join(repo, ".gitmodules")) catch { _ => false } { d.submodules = list_submodules(repo) }
+    if file_mentions(std.path.join(repo, ".gitattributes"), "filter=lfs") { d.lfs_files = lfs_files(repo) }
+    move d
+}
+
+/// Time since `ts` as the Graph shows it: `12 min`, `3 h`, `yesterday`, `5 days`, then the date.
+pub fn age_label(loc: Locale, now: i64, ts: i64) -> str {
+    let es = loc is .Es
+    let s = now - ts
+    if s < 60 { return if es { "ahora" } else { "now" } }
+    if s < 3600 { return "${s / 60} min" }
+    if s < 86400 { return "${s / 3600} h" }
+    if s < 2 * 86400 { return if es { "ayer" } else { "yesterday" } }
+    if s < 30 * 86400 { return if es { "${s / 86400} días" } else { "${s / 86400} days" } }
+    day_of(ts)
+}
+
+/// The text of the Undo button: it names what it will undo.
+pub fn undo_label(loc: Locale, a: UndoAction) -> str {
+    let es = loc is .Es
+    match a {
+        .RestoreSnapshot { .. } | .ReapplyPatch { .. } => if es { "Deshacer descartar" } else { "Undo discard" }
+        .ResetSoft { .. } => if es { "Deshacer commit" } else { "Undo commit" }
+        .RecreateBranch { .. } => if es { "Deshacer borrar branch" } else { "Undo delete branch" }
+        .RenameBranchBack { .. } => if es { "Deshacer renombrar branch" } else { "Undo rename branch" }
+        .UnstageFile { .. } => if es { "Deshacer stage" } else { "Undo stage" }
+        .StageFile { .. } => if es { "Deshacer unstage" } else { "Undo unstage" }
+        .RestoreTag { .. } => if es { "Deshacer borrar tag" } else { "Undo delete tag" }
+    }
+}

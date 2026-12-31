@@ -85,7 +85,7 @@ test "real git workflow: staging lines, commit/amend, branch, merge, snapshot+un
         git_commit(repo, "feat commit", false)?
         git_commit(repo, "feat commit amended", true)?
         create_tag(repo, "v0.1", "", "release")?
-        let commits = log_commits(repo, 20, 0)?
+        let commits = log_commits(repo, 20)?
         assert commits.len() == 2
         assert commits[0].subject == "feat commit amended"
         let blame = git_blame(repo, "feat.txt", "")?
@@ -154,4 +154,240 @@ test "real git: conflict resolution, interactive rebase, and worktree lifecycle"
         remove_worktree(repo, wt_path)?
         assert (list_worktrees(repo)?).len() == 1
     }
+}
+
+test "discarding everything empties Pending Changes and Undo brings back the exact bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.with_prefix("vein-discard")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+        // "año" in Latin-1: 0xF1 is not valid UTF-8, and git still treats the file as text.
+        let before: Vec<u8> = [0x61u8, 0xF1u8, 0x6Fu8, 0x0Au8]
+        let after: Vec<u8> = [0x61u8, 0xF1u8, 0x6Fu8, 0x0Au8, 0xE9u8, 0x0Au8]
+        let latin = std.path.join(repo, "latin1.txt")
+        std.sys.Fs.write(latin, before)?
+        write_file(repo, "keep.txt", "one\n")?
+        stage_all(repo)?
+        git_commit(repo, "initial", false)?
+
+        std.sys.Fs.write(latin, after)?
+        write_file(repo, "keep.txt", "two\n")?
+        stage_file(repo, "keep.txt")?
+        write_file(repo, "new.txt", "untracked\n")?
+
+        let undo = UndoStack {}
+        undo.push(discard_with_snapshot(repo, "Discard Pending Changes", [])?)
+        assert git_status(repo)?.files.is_empty()
+        assert std.sys.Fs.read(latin)? == before
+
+        let _ = undo.pop_and_apply(repo)?
+        assert std.sys.Fs.read(latin)? == after
+        assert std.sys.Fs.read_text(std.path.join(repo, "keep.txt"))? == "two\n"
+        assert std.sys.Fs.read_text(std.path.join(repo, "new.txt"))? == "untracked\n"
+        assert git_status(repo)?.files.len() == 3
+        assert stash_list(repo)?.is_empty()
+    }
+}
+
+test "a file with staged and unstaged edits, a rename and a delete come back from a Snapshot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.with_prefix("vein-snap")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+        write_file(repo, "both.txt", "1\n2\n3\n")?
+        write_file(repo, "old name.txt", "same text in both names\n")?
+        write_file(repo, "gone.txt", "bye\n")?
+        stage_all(repo)?
+        git_commit(repo, "initial", false)?
+
+        write_file(repo, "both.txt", "1 staged\n2\n3\n")?
+        stage_file(repo, "both.txt")?
+        write_file(repo, "both.txt", "1 staged\n2\n3 not staged\n")?
+        let _ = run_git(repo, ["mv", "old name.txt", "new name.txt"])?
+        std.sys.Fs.remove(std.path.join(repo, "gone.txt"))?
+        write_file(repo, "added.txt", "staged and new\n")?
+        stage_file(repo, "added.txt")?
+        let before = git_status(repo)?.files
+
+        let undo = UndoStack {}
+        undo.push(discard_with_snapshot(repo, "Discard Pending Changes", [])?)
+        assert git_status(repo)?.files.is_empty()
+        assert std.sys.Fs.read_text(std.path.join(repo, "old name.txt"))? == "same text in both names\n"
+
+        let _ = undo.pop_and_apply(repo)?
+        assert std.sys.Fs.read_text(std.path.join(repo, "both.txt"))? == "1 staged\n2\n3 not staged\n"
+        assert !(std.sys.Fs.exists(std.path.join(repo, "gone.txt"))?)
+        assert git_status(repo)?.files.len() == before.len()
+        assert run_git(repo, ["show", ":both.txt"])?.stdout == "1 staged\n2\n3\n"
+    }
+}
+
+test "Undo of a commit refuses once HEAD is somewhere else, and stays on the stack" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.with_prefix("vein-undo")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+        write_file(repo, "a.txt", "1\n")?
+        stage_all(repo)?
+        git_commit(repo, "one", false)?
+        let one = head_oid(repo)
+        create_branch(repo, "other", "", false)?
+        write_file(repo, "a.txt", "2\n")?
+        stage_all(repo)?
+        git_commit(repo, "two", false)?
+        let undo = UndoStack {}
+        undo.push(.ResetSoft { prev_head: one.clone(), new_head: head_oid(repo) })
+
+        checkout_branch(repo, "other")?
+        assert (try undo.pop_and_apply(repo)) is .Err(_)
+        assert undo.can_undo()
+        checkout_branch(repo, "main")?
+        let _ = undo.pop_and_apply(repo)?
+        assert head_oid(repo) == one
+        assert git_status(repo)?.files[0].staged
+    }
+}
+
+test "checking out a remote Branch follows it with a local one, and never detaches HEAD or touches a file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.with_prefix("vein-remote")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let up = tmp.join("up")?
+        std.sys.Fs.create_dir(up)?
+        init_test_repo(up)?
+        write_file(up, "a.txt", "1\n")?
+        stage_all(up)?
+        git_commit(up, "one", false)?
+        create_branch(up, "fix/deep", "", false)?
+        let repo = clone_repo(up, tmp.join("repo")?, .None)?
+        // `origin/HEAD` is not a Branch, and its short name is just "origin".
+        for b in list_branches(repo)? { assert b.name != "origin" }
+
+        checkout_branch(repo, "origin/fix/deep")?
+        assert git_status(repo)?.branch_name == "fix/deep"
+        assert git_status(repo)?.upstream == "origin/fix/deep"
+        checkout_branch(repo, "origin/main")?
+        assert git_status(repo)?.branch_name == "main"
+
+        write_file(repo, "a.txt", "edited\n")?
+        assert (try checkout_branch(repo, "a.txt")) is .Err(_)
+        assert std.sys.Fs.read_text(std.path.join(repo, "a.txt"))? == "edited\n"
+    }
+}
+
+test "the Graph leaves out stashes and names each ref by what it is" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.with_prefix("vein-refs")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+        write_file(repo, "a.txt", "1\n")?
+        stage_all(repo)?
+        git_commit(repo, "one", false)?
+        create_tag(repo, "v1", "", "annotated")?
+        write_file(repo, "a.txt", "2\n")?
+        stash_push(repo, "later", false)?
+
+        let d = read_repo(repo)?
+        assert d.stashes.len() == 1
+        assert d.commits.len() == 1
+        assert !d.has_more()
+        assert d.tags[0].commit_oid == d.commits[0].oid
+        let labels: Vec<RefLabel> = []
+        for r in d.commits[0].refs { if parse_ref_label(r) is .Some(l) { labels.push(l.clone()) } }
+        assert labels.contains(RefLabel { name: "main", kind: .Head })
+        assert labels.contains(RefLabel { name: "v1", kind: .Tag })
+        assert log_commits(repo, 0)?.len() == 1
+    }
+}
+
+test "hunks and lines of CRLF, accented, new and deleted files reach the index unchanged" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.with_prefix("vein-lines")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+        let _ = run_git(repo, ["config", "diff.noprefix", "true"])?
+        let _ = run_git(repo, ["config", "color.ui", "always"])?
+        let _ = run_git(repo, ["config", "core.autocrlf", "false"])?
+        write_file(repo, "año nuevo.txt", "uno\r\ndos\r\n")?
+        write_file(repo, "del.txt", "x\ny\n")?
+        stage_all(repo)?
+        git_commit(repo, "initial", false)?
+
+        write_file(repo, "año nuevo.txt", "uno\r\nDOS\r\n")?
+        let d = working_diff(repo, "año nuevo.txt", false, false)?
+        assert d[0].new_path == "año nuevo.txt"
+        stage_hunk(repo, d[0], 0)?
+        assert run_git(repo, ["show", ":año nuevo.txt"])?.stdout == "uno\r\nDOS\r\n"
+
+        // One line of a new file: the rest stays out of the index.
+        write_file(repo, "new.txt", "a\nb\n")?
+        let n = working_diff(repo, "new.txt", false, true)?
+        assert n[0].hunks[0].lines.len() == 2
+        stage_lines(repo, n[0], 0, [0])?
+        assert run_git(repo, ["show", ":new.txt"])?.stdout == "a\n"
+        // One of the two lines of a staged new file goes back out.
+        stage_file(repo, "new.txt")?
+        unstage_lines(repo, working_diff(repo, "new.txt", true, false)?[0], 0, [1])?
+        assert run_git(repo, ["show", ":new.txt"])?.stdout == "a\n"
+
+        std.sys.Fs.remove(std.path.join(repo, "del.txt"))?
+        stage_lines(repo, working_diff(repo, "del.txt", false, false)?[0], 0, [0])?
+        assert run_git(repo, ["show", ":del.txt"])?.stdout == "y\n"
+
+        // Latin-1 text can't travel as UTF-8, so staging a part of it is refused.
+        let latin: Vec<u8> = [0x61u8, 0xF1u8, 0x0Au8]
+        std.sys.Fs.write(std.path.join(repo, "latin.txt"), latin)?
+        let l = working_diff(repo, "latin.txt", false, true)?
+        assert l[0].is_binary || (try stage_hunk(repo, l[0], 0)) is .Err(_)
+    }
+}
+
+test "blame shows days and the Graph shows ages" {
+    let b = parse_blame_porcelain("0123456789012345678901234567890123456789 1 1 1\nauthor Ana\nauthor-time 1767052800\n\thello\n")
+    assert b[0].date_short == "2025-12-30"
+    assert day_of(std.i64.MAX) == ""
+    assert age_label(.En, 1000, 280) == "12 min"
+    assert age_label(.Es, 100000, 1000) == "ayer"
+    assert age_label(.En, 200000, 1000) == "2 days"
+}
+
+test "interactive rebase from the first commit lists and rewrites every commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.with_prefix("vein-root")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+        for name in ["one", "two"] {
+            write_file(repo, "$name.txt", "$name\n")?
+            stage_all(repo)?
+            git_commit(repo, name, false)?
+        }
+        let items = list_rebase_items(repo, "--root")?
+        assert items.len() == 2
+        items[0].action = .Reword
+        items[0].new_message = "first"
+        run_interactive_rebase(repo, "--root", items)?
+        let log = run_git(repo, ["log", "--format=%s"])?
+        assert log.stdout == "two\nfirst\n"
+    }
+}
+
+test "a PATH from Finder gains the folders of Homebrew once" {
+    if std.os.target() is .MacOs {
+        assert path_with_homebrew("/usr/bin:/bin") == "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
+        assert path_with_homebrew("/opt/homebrew/bin:/usr/local/bin:/bin") == "/opt/homebrew/bin:/usr/local/bin:/bin"
+    } else {
+        assert path_with_homebrew("/usr/bin:/bin") == "/usr/bin:/bin"
+    }
+}
+
+test "error messages, Branch names and extensions outside ASCII are read, not trapped" {
+    assert is_auth_stderr("fatal: Authentication failed for 'https://example.com/año.git'")
+    assert !is_auth_stderr("error: pathspec 'mañana' did not match")
+    assert syntax_lang_for_path("notas.AÑO").is_empty()
 }

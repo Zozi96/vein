@@ -1,59 +1,56 @@
-/// Dark-only Vein visual design tokens and canvas logo (two veins joining at a commit into a V).
+/// Vein's look: dark only, IBM Plex, and crimson for the current Lane and the main action.
 namespace vein
 
 pub const COLOR_BG: u32 = 0x150C0Eu32
-pub const COLOR_SURFACE: u32 = 0x1D1215u32
-pub const COLOR_ELEVATED: u32 = 0x26181Cu32
-pub const COLOR_HOVER: u32 = 0x2E1D22u32
+/// Tab bar, sidebar and diff.
+pub const COLOR_DEEP: u32 = 0x0E0809u32
+pub const COLOR_SURFACE: u32 = 0x1F1215u32
+pub const COLOR_ELEVATED: u32 = 0x2A181Cu32
+pub const COLOR_HOVER: u32 = 0x211317u32
 pub const COLOR_BORDER: u32 = 0x382126u32
 pub const COLOR_TEXT: u32 = 0xF5ECEDu32
-pub const COLOR_MUTED: u32 = 0xB8A1A6u32
-pub const COLOR_DIM: u32 = 0x876F74u32
+pub const COLOR_MUTED: u32 = 0xC4B0B3u32
+pub const COLOR_DIM: u32 = 0x9C878Bu32
 
-/// Main action crimson.
+/// Main action.
 pub const COLOR_CRIMSON: u32 = 0xB3132Fu32
 pub const COLOR_CRIMSON_HOVER: u32 = 0xC91A39u32
-/// Current Lane crimson (thicker + glow).
 pub const COLOR_CURRENT_LANE: u32 = 0xE8304Fu32
-pub const COLOR_SELECTION_BG: u32 = 0x6E182Cu32
+pub const COLOR_SELECTION_BG: u32 = 0x4A0F1Du32
+pub const COLOR_TEXT_SELECTION: u32 = 0x6E182Cu32
 
-/// Diff colours chosen to stay distinct from brand crimson.
+/// Removed and added lines, kept apart from the crimson of the brand.
 pub const COLOR_REMOVED: u32 = 0xFF9466u32
 pub const COLOR_REMOVED_BG: u32 = 0x3B1B10u32
+pub const COLOR_REMOVED_TEXT: u32 = 0xFFD2BDu32
 pub const COLOR_ADDED: u32 = 0x5CC8B0u32
 pub const COLOR_ADDED_BG: u32 = 0x0D2E2Au32
+pub const COLOR_ADDED_TEXT: u32 = 0xC5F0E5u32
+pub const COLOR_MODIFIED: u32 = 0xE9C07Au32
 
-pub const FONT_FAMILY_SANS: str = "IBM Plex Sans"
-pub const FONT_FAMILY_MONO: str = "IBM Plex Mono"
+// One slot per file of IBM Plex; `register_fonts` fills them.
+pub const FACE_SANS: u8 = 16u8
+pub const FACE_SANS_MEDIUM: u8 = 17u8
+pub const FACE_SANS_BOLD: u8 = 18u8
+pub const FACE_PLEX_MONO: u8 = 19u8
+pub const FACE_PLEX_MONO_BOLD: u8 = 20u8
 
-pub const DIFF_ROW_H: f32 = 20.0
-pub const GRAPH_ROW_H: f32 = 28.0
-pub const LANE_STEP: f32 = 16.0
-pub const EDITOR_ROW_H: f32 = 19.0
-pub const EDITOR_PAD: f32 = 8.0
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+pub fn rgba(hex: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(hex, alpha) }
 
-pub fn rgb(hex: u32) -> ui.Color {
-    ui.Color.from_rgb(hex, 1.0)
-}
-
-pub fn rgba(hex: u32, alpha: f32) -> ui.Color {
-    ui.Color.from_rgb(hex, alpha)
-}
-
-/// Colour for a Graph Lane index. Index 0 is reserved for the current HEAD Lane (#E8304F).
-/// Remaining indices are distinct and avoid conflict with removed orange / added teal.
+/// Colour of a Lane. 0 is the current one.
 pub fn lane_color_hex(color_idx: u64, is_current: bool) -> u32 {
-    if is_current || color_idx == 0 { return COLOR_CURRENT_LANE }
-    match color_idx % 10 {
-        1 => 0x6BA4FFu32 // cobalt
-        2 => 0xC792EAu32 // lavender
-        3 => 0xF7C948u32 // amber gold
-        4 => 0x89DDFFu32 // ice cyan
-        5 => 0xF071A8u32 // rose pink
-        6 => 0xA8C86Du32 // moss
-        7 => 0x9C8ADEu32 // periwinkle
-        8 => 0xD4A373u32 // sand
-        9 => 0x6FC2D0u32 // steel sky
+    if is_current { return COLOR_CURRENT_LANE }
+    match color_idx % vein_core.LANE_PALETTE_SIZE {
+        1 => 0xE9A83Fu32
+        2 => 0x45BDB2u32
+        3 => 0x6AA5F5u32
+        4 => 0xB08CF5u32
+        5 => 0xF071A8u32
+        6 => 0xA8C86Du32
+        7 => 0x89DDFFu32
+        8 => 0xD4A373u32
+        9 => 0xC9A3E8u32
         _ => COLOR_CURRENT_LANE
     }
 }
@@ -80,11 +77,39 @@ pub fn syntax_tone_color(tone: syntax.Tone) -> ui.Color {
     }
 }
 
-pub fn font_sans(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
-pub fn font_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+pub fn font_sans(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_SANS) }
+pub fn font_medium(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_SANS_MEDIUM) }
+pub fn font_bold(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_SANS_BOLD) }
+pub fn font_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_PLEX_MONO) }
+pub fn font_mono_bold(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_PLEX_MONO_BOLD) }
 
-pub fn panel_style(bg: u32) -> ui.Style {
-    ui.Style { bg: .Some(rgb(bg)), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)), clip_children: true }
+/// The file or family of each font slot. A family of the system stands in for a missing file.
+pub fn font_specs() -> Vec<(u8, str)> needs { std.sys.Process, std.sys.Fs } {
+    let mac = std.os.target() is .MacOs
+    let sans = if mac { "Helvetica Neue" } else { "sans-serif" }
+    let mono = if mac { "Menlo" } else { "monospace" }
+    let files: [(u8, str, str)] = [
+        (FACE_SANS, "IBMPlexSans-Regular.ttf", sans.clone()),
+        (FACE_SANS_MEDIUM, "IBMPlexSans-Medium.ttf", sans.clone()),
+        (FACE_SANS_BOLD, "IBMPlexSans-SemiBold.ttf", sans.clone()),
+        (FACE_PLEX_MONO, "IBMPlexMono-Regular.ttf", mono.clone()),
+        (FACE_PLEX_MONO_BOLD, "IBMPlexMono-SemiBold.ttf", mono.clone()),
+    ]
+    let exe = std.sys.Process.self_path() catch { _ => "" }
+    let bin = std.path.parent(exe) catch { NotFound => "" }
+    let dir = ""
+    // Inside Vein.app, in an installed Linux package, and beside `target/` while developing.
+    for d in ["../Resources/fonts", "../share/vein/fonts", "../assets/fonts"] {
+        let p = std.path.normalize(std.path.join(bin, d))
+        let there = std.sys.Fs.exists(std.path.join(p, "IBMPlexSans-Regular.ttf")) catch { _ => false }
+        if there && dir.is_empty() { dir = p }
+    }
+    [(slot, if dir.is_empty() { family.clone() } else { std.path.join(dir, file) }) for (slot, file, family) in files]
+}
+
+/// Text of one colour and font.
+pub fn ink(mut v: ui.View<Msg>, hex: u32, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(hex)), font })
 }
 
 pub fn card_style(bg: u32, border: u32) -> ui.Style {
@@ -94,15 +119,18 @@ pub fn card_style(bg: u32, border: u32) -> ui.Style {
 pub fn btn_secondary_style() -> ui.Style {
     ui.Style {
         bg: .Some(rgb(COLOR_ELEVATED)),
-        hover_bg: .Some(rgb(COLOR_HOVER)),
-        pressed_bg: .Some(rgb(0x3D262Cu32)),
-        border_w: 1.0,
-        border: .Some(rgb(COLOR_BORDER)),
+        hover_bg: .Some(rgb(COLOR_BORDER)),
+        pressed_bg: .Some(rgb(0x45292Fu32)),
         color: .Some(rgb(COLOR_TEXT)),
         radius: 5.0,
-        pad: ui.Insets.xy(10.0, 5.0),
-        font: font_sans(12.0),
+        pad: ui.Insets.xy(12.0, 6.0),
+        font: font_sans(13.0),
     }
+}
+
+/// The small buttons beside a list or a hunk.
+pub fn btn_small_style(color: u32) -> ui.Style {
+    ui.Style { color: .Some(rgb(color)), pad: ui.Insets.xy(9.0, 2.0), font: font_sans(12.0), ..btn_secondary_style() }
 }
 
 pub fn btn_primary_style() -> ui.Style {
@@ -110,24 +138,27 @@ pub fn btn_primary_style() -> ui.Style {
         bg: .Some(rgb(COLOR_CRIMSON)),
         hover_bg: .Some(rgb(COLOR_CRIMSON_HOVER)),
         pressed_bg: .Some(rgb(0x8F0E25u32)),
-        color: .Some(rgb(0xFFFFFFu32)),
-        radius: 5.0,
-        pad: ui.Insets.xy(12.0, 6.0),
-        font: font_sans(12.0),
+        font: font_bold(13.0),
+        ..btn_secondary_style()
     }
 }
 
-pub fn btn_danger_style() -> ui.Style {
-    ui.Style {
-        bg: .Some(rgb(0x4D1E13u32)),
-        hover_bg: .Some(rgb(0x69291Au32)),
-        border_w: 1.0,
-        border: .Some(rgb(COLOR_REMOVED)),
-        color: .Some(rgb(COLOR_REMOVED)),
-        radius: 5.0,
-        pad: ui.Insets.xy(10.0, 5.0),
-        font: font_sans(12.0),
-    }
+/// A field on a dark card.
+pub fn field_spec(mut v: ui.View<Msg>, value: str, h: f32) -> ui.FieldSpec {
+    // The hint of an empty field is drawn with the colour of its text.
+    let color = if value.is_empty() { COLOR_DIM } else { COLOR_TEXT }
+    let st = v.style(ui.Style { bg: .Some(rgb(COLOR_DEEP)), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)), color: .Some(rgb(color)), caret_ink: .Some(rgb(COLOR_CURRENT_LANE)), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), font: font_sans(13.0) })
+    ui.FieldSpec { w: .Fill, h: .Fixed { pt: h }, font: .Some(font_sans(13.0)), style: st }
+}
+
+/// `text` cut with "…" to fit in `max_w`.
+pub fn fit(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w: f32) -> str {
+    // No letter is wider than its size, so most texts need no measuring.
+    if text.len().to_f32() * font.effective_pt() <= max_w { return text.clone() }
+    let w = v.measure_text(text, font)
+    if w <= max_w || w <= 0.0 { return text.clone() }
+    let keep = (text.len().to_f32() * std.num.max(max_w - font.effective_pt(), 0.0) / w).to_u64()
+    "${text[0..text.floor_char_boundary(keep)].trim()}…"
 }
 
 /// Draws the Vein logo: two veins joining at a commit node to form a V.

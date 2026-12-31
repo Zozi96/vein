@@ -21,10 +21,11 @@ pub fn next_rebase_action(a: RebaseAction) -> RebaseAction {
     }
 }
 
-/// Lists commits in `<onto>..HEAD` oldest-first for interactive rebase.
+/// Lists commits in `<onto>..HEAD` oldest-first for interactive rebase; all of them for `--root`.
 pub fn list_rebase_items(repo: str, onto: str) -> Vec<RebaseItem> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    let range = "$onto..HEAD"
-    let out = run_git(repo, ["log", "--reverse", "--format=%H%x1f%h%x1f%s", range])?
+    let range = if onto == "--root" { "HEAD" } else { "$onto..HEAD" }
+    // Without merges, which a rebase leaves out.
+    let out = run_git(repo, ["log", "--reverse", "--no-merges", "--format=%H%x1f%h%x1f%s", range])?
     let items: Vec<RebaseItem> = []
     for line in out.stdout.split("\n") {
         if line.trim().is_empty() { continue }

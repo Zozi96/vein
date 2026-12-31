@@ -1,0 +1,107 @@
+/// Work that must not stop the window: the network, the full history and the periodic reads.
+/// `on` only writes what it wants in `AppState.jobs`. The window loop runs it on another thread
+/// and hands the answer to `finish`.
+namespace vein
+
+@derive(Eq)
+pub enum GhAction {
+    CreatePr { title: str, body: str },
+    CheckoutPr { number: u64 },
+    ApprovePr { number: u64 },
+    MergePr { number: u64, method: str },
+    ReviewLine { number: u64, path: str, line: u64, body: str },
+    CreateIssue { title: str, body: str },
+    CommentIssue { number: u64, body: str },
+}
+
+@derive(Eq)
+pub enum Job {
+    History { repo: str, head: str, key: str },
+    /// The repository, and the diff of the file selected in Pending Changes unless `path` is empty.
+    Reload { repo: str, epoch: u64, path: str, staged: bool, untracked: bool },
+    Remote { repo: str, op: PendingAuthRetry, secret: Option<str> },
+    GitHub { repo: str },
+    Gh { repo: str, act: GhAction },
+}
+
+pub enum JobDone {
+    History { repo: str, key: str, commits: Vec<vein_core.Commit>, rows: Vec<vein_core.GraphRow> },
+    Reload { repo: str, epoch: u64, data: vein_core.RepoData, path: str, diffs: Vec<vein_core.FileDiff> },
+    Remote { repo: str, op: PendingAuthRetry, root: str, error: Option<vein_core.VeinError> },
+    GitHub { repo: str, status: vein_core.GhStatus, prs: Vec<vein_core.PullRequest>, issues: Vec<vein_core.GhIssue> },
+    Gh { repo: str, act: GhAction, answer: str, error: Option<vein_core.VeinError> },
+    /// A background read that failed changes nothing; the next one may work.
+    Nothing,
+}
+
+priv fn run_remote(repo: str, op: PendingAuthRetry, secret: Option<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { vein_core.VeinError } {
+    match op {
+        .None => {}
+        .Clone { url, dest } => return vein_core.clone_repo(url, dest, secret)?
+        .Fetch { .. } => vein_core.git_fetch(repo, "", secret)?
+        .Pull { strategy } => vein_core.git_pull(repo, strategy, secret)?
+        .Push { remote, branch, force_with_lease } => vein_core.git_push(repo, remote, branch, force_with_lease, secret)?
+        .DeleteRemoteBranch { remote, branch } => vein_core.delete_remote_branch(repo, remote, branch, secret)?
+    }
+    ""
+}
+
+priv fn run_gh_action(repo: str, act: GhAction) -> str needs { std.sys.Process, std.sys.Env } fails { vein_core.VeinError } {
+    match act {
+        .CreatePr { title, body } => return vein_core.create_pr(repo, title, body, "")?
+        .CreateIssue { title, body } => return vein_core.create_issue(repo, title, body)?
+        .CheckoutPr { number } => vein_core.checkout_pr(repo, number)?
+        .ApprovePr { number } => vein_core.approve_pr(repo, number, "")?
+        .MergePr { number, method } => vein_core.merge_pr(repo, number, method)?
+        .ReviewLine { number, path, line, body } => vein_core.add_pr_line_review(repo, number, path, line, body)?
+        .CommentIssue { number, body } => vein_core.comment_issue(repo, number, body)?
+    }
+    ""
+}
+
+pub fn run_job(job: Job) -> JobDone needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match job {
+        .History { repo, head, key } => {
+            let commits = vein_core.log_commits(repo, 0) catch { _ => return .Nothing }
+            let rows = vein_core.compute_graph(commits, head)
+            .History { repo: repo.clone(), key: key.clone(), commits: move commits, rows: move rows }
+        }
+        .Reload { repo, epoch, path, staged, untracked } => {
+            let data = vein_core.read_repo(repo) catch { _ => return .Nothing }
+            let diffs = if path.is_empty() { [] } else { vein_core.working_diff(repo, path, staged, untracked) catch { _ => return .Nothing } }
+            .Reload { repo: repo.clone(), epoch, data: move data, path: path.clone(), diffs: move diffs }
+        }
+        .Remote { repo, op, secret } => {
+            let r = try run_remote(repo, op, secret)
+            match r {
+                .Ok(root) => .Remote { repo: repo.clone(), op: op.clone(), root, error: .None }
+                .Err(e) => .Remote { repo: repo.clone(), op: op.clone(), root: "", error: .Some(e) }
+            }
+        }
+        .GitHub { repo } => {
+            let status = vein_core.check_gh_status()
+            if status != .Ready { return .GitHub { repo: repo.clone(), status, prs: [], issues: [] } }
+            let prs = vein_core.list_prs(repo) catch { _ => [] }
+            let issues = vein_core.list_issues(repo) catch { _ => [] }
+            .GitHub { repo: repo.clone(), status, prs: move prs, issues: move issues }
+        }
+        .Gh { repo, act } => {
+            let r = try run_gh_action(repo, act)
+            match r {
+                .Ok(answer) => .Gh { repo: repo.clone(), act: act.clone(), answer, error: .None }
+                .Err(e) => .Gh { repo: repo.clone(), act: act.clone(), answer: "", error: .Some(e) }
+            }
+        }
+    }
+}
+
+/// Runs the pending jobs here and now, for checks and tests that have no window loop.
+pub fn run_jobs_now(mut s: AppState) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    while !s.jobs.is_empty() {
+        let jobs = std.mem.replace(mut s.jobs, [])
+        for j in jobs {
+            s.running += 1
+            finish(mut s, run_job(j))
+        }
+    }
+}

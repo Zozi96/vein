@@ -112,11 +112,27 @@ pub fn parse_log_output(raw: str) -> Vec<Commit> {
     commits
 }
 
-/// Reads topologically ordered commit history for the Graph.
-pub fn log_commits(repo: str, limit: u64, skip: u64) -> Vec<Commit> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    let fmt = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ad%x1f%D%x1f%s%x1f%b%x1e"
-    let args: Vec<str> = ["log", "--all", "--topo-order", "--date=short", "-n", "$limit", "--skip=$skip", fmt]
-    let out = run_git(repo, args) catch { e =>
+/// Arguments that read the Graph's history, newest first: Branches, tags and HEAD, but not the
+/// commits git keeps for itself (`refs/stash`, notes, prefetch).
+/// `limit` 0 reads all of it, and then no parent comes before its children even if a clock was
+/// wrong. That order makes git walk the whole history first, so a page keeps git's own order.
+pub fn log_args(limit: u64) -> Vec<str> {
+    let args: Vec<str> = [
+        "log", "--exclude=refs/stash", "--exclude=refs/notes/*", "--exclude=refs/prefetch/*", "--exclude=refs/replace/*", "--exclude=refs/original/*", "--all",
+        "--date=short", "--decorate=full", "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ad%x1f%D%x1f%s%x1f%b%x1e",
+    ]
+    if limit == 0 {
+        args.push("--date-order")
+    } else {
+        args.push("-n")
+        args.push("$limit")
+    }
+    args
+}
+
+/// Reads up to `limit` commits for the Graph, or the full history when `limit` is 0.
+pub fn log_commits(repo: str, limit: u64) -> Vec<Commit> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_git(repo, log_args(limit)) catch { e =>
         match e {
             .GitFailed { stderr, .. } => {
                 // Empty repo with no commits yet returns exit 128 ("does not have any commits yet").
@@ -159,12 +175,30 @@ priv fn parse_u64_lead_read(s: str) -> u64 {
     val
 }
 
+/// Turns one full decoration of `git log --decorate=full` into a label, or `.None` for the refs
+/// the Graph doesn't show.
+pub fn parse_ref_label(raw: str) -> Option<RefLabel> {
+    let is_head = raw.starts_with("HEAD -> ")
+    let r = if is_head { raw[8..raw.len()].clone() } else { raw.clone() }
+    if r == "HEAD" { return .Some(RefLabel { name: "HEAD", kind: .Head }) }
+    if r.starts_with("refs/heads/") { return .Some(RefLabel { name: r[11..r.len()].clone(), kind: if is_head { .Head } else { .Local } }) }
+    if r.starts_with("refs/remotes/") && !r.ends_with("/HEAD") { return .Some(RefLabel { name: r[13..r.len()].clone(), kind: .Remote }) }
+    if r.starts_with("tag: refs/tags/") { return .Some(RefLabel { name: r[15..r.len()].clone(), kind: .Tag }) }
+    .None
+}
+
+pub fn branches_args() -> Vec<str> {
+    ["for-each-ref", "--format=%(HEAD)%1f%(refname)%1f%(refname:short)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track)", "refs/heads", "refs/remotes"]
+}
+
 /// Lists all local and remote Branches with upstream and ahead/behind counts.
 pub fn list_branches(repo: str) -> Vec<Branch> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    let fmt = "--format=%(HEAD)%1f%(refname)%1f%(refname:short)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track)"
-    let out = run_git(repo, ["for-each-ref", fmt, "refs/heads", "refs/remotes"])?
+    parse_branches(run_git(repo, branches_args())?.stdout)
+}
+
+pub fn parse_branches(raw: str) -> Vec<Branch> {
     let branches: Vec<Branch> = []
-    let lines = split_on_byte(out.stdout, '\n')
+    let lines = split_on_byte(raw, '\n')
     for line in lines {
         if line.trim().is_empty() { continue }
         let parts = split_on_byte(line, 0x1Fu8)
@@ -172,7 +206,8 @@ pub fn list_branches(repo: str) -> Vec<Branch> needs { std.sys.Process, std.sys.
         let is_head = parts[0].trim() == "*"
         let full_ref = parts[1].clone()
         let name = parts[2].clone()
-        if name.ends_with("/HEAD") { continue }
+        // The short name of `refs/remotes/origin/HEAD` is just `origin`.
+        if full_ref.starts_with("refs/remotes/") && full_ref.ends_with("/HEAD") { continue }
         let target_oid = parts[3].trim().clone()
         let is_remote = full_ref.starts_with("refs/remotes/")
         let upstream = parts[4].clone()
@@ -182,23 +217,36 @@ pub fn list_branches(repo: str) -> Vec<Branch> needs { std.sys.Process, std.sys.
     branches
 }
 
+pub fn tags_args() -> Vec<str> {
+    ["for-each-ref", "--sort=-creatordate", "--format=%(refname:lstrip=2)%1f%(objectname)%1f%(*objectname)", "refs/tags"]
+}
+
 pub fn list_tags(repo: str) -> Vec<Tag> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    let out = run_git(repo, ["for-each-ref", "--format=%(refname:short)%1f%(objectname)", "refs/tags"])?
+    parse_tags(run_git(repo, tags_args())?.stdout)
+}
+
+pub fn parse_tags(raw: str) -> Vec<Tag> {
     let tags: Vec<Tag> = []
-    for line in split_on_byte(out.stdout, '\n') {
+    for line in split_on_byte(raw, '\n') {
         if line.trim().is_empty() { continue }
         let parts = split_on_byte(line, 0x1Fu8)
-        if parts.len() >= 2 {
-            tags.push(Tag { name: parts[0].clone(), target_oid: parts[1].trim().clone() })
+        if parts.len() >= 3 {
+            let target_oid = parts[1].trim().clone()
+            // An annotated tag is an object of its own: the commit is the peeled one.
+            let peeled = parts[2].trim()
+            tags.push(Tag { name: parts[0].clone(), commit_oid: if peeled.is_empty() { target_oid.clone() } else { peeled.clone() }, target_oid })
         }
     }
     tags
 }
 
 pub fn list_remotes(repo: str) -> Vec<Remote> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    let out = run_git(repo, ["remote", "-v"])?
+    parse_remotes(run_git(repo, ["remote", "-v"])?.stdout)
+}
+
+pub fn parse_remotes(raw: str) -> Vec<Remote> {
     let remotes: Vec<Remote> = []
-    for line in split_on_byte(out.stdout, '\n') {
+    for line in split_on_byte(raw, '\n') {
         let t = line.trim()
         if t.is_empty() { continue }
         let tab = (try t.find("\t")).ok()
@@ -314,11 +362,19 @@ priv fn tok_after_spaces(s: str, skip_spaces: u64) -> str {
     s.clone()
 }
 
+pub fn status_args() -> Vec<str> { ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"] }
+
 /// Reads working folder and index Pending Changes plus repo operation state flags.
 pub fn git_status(repo: str) -> PendingChanges needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
-    let out = run_git(repo, ["status", "--porcelain=v2", "--branch", "-z"])?
-    let pc = parse_status_v2_z(out.stdout)
-    let gd = git_dir_of(repo) catch { _ => "" }
+    let answers = run_git_reads(repo, [status_args(), ["rev-parse", "--absolute-git-dir"]])?
+    if !answers[0].ok { fail .GitFailed { command: "status", code: 1, stderr: repo.clone() } }
+    pending_from(answers[0].out, answers[1].out)
+}
+
+/// `parse_status_v2_z` plus the operation in progress that the git directory `gd` records.
+pub fn pending_from(raw: str, git_dir: str) -> PendingChanges needs { std.sys.Fs } {
+    let gd = git_dir.trim()
+    let pc = parse_status_v2_z(raw)
     if !gd.is_empty() {
         pc.merging = (std.sys.Fs.exists(std.path.join(gd, "MERGE_HEAD")) catch { _ => false })
         pc.rebasing = (std.sys.Fs.exists(std.path.join(gd, "rebase-merge")) catch { _ => false })
@@ -329,9 +385,18 @@ pub fn git_status(repo: str) -> PendingChanges needs { std.sys.Process, std.sys.
     pc
 }
 
+/// The patch format `parse_unified_diff` reads, whatever `diff.*` and `color.*` say in the user's config.
+priv fn push_diff_flags(mut args: Vec<str>) {
+    for f in ["--patch", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"] { args.push(f.clone()) }
+}
+
 /// Returns parsed diffs for a single commit.
 pub fn commit_diff(repo: str, oid: str) -> Vec<FileDiff> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
-    let out = run_git(repo, ["show", "--format=", "--patch", "--find-renames", oid.clone()])?
+    // A merge is shown against the Branch it was merged into.
+    let args: Vec<str> = ["show", "--format=", "--first-parent", "--find-renames"]
+    push_diff_flags(mut args)
+    args.push(oid.clone())
+    let out = run_git(repo, args)?
     parse_unified_diff(out.stdout)
 }
 
@@ -340,16 +405,30 @@ pub fn working_diff(repo: str, path: str, staged: bool, untracked: bool) -> Vec<
     if untracked {
         let full = std.path.join(repo, path)
         let text = std.sys.Fs.read_text(full) catch { _ => return [FileDiff { old_path: "", new_path: path.clone(), is_binary: true, is_new: true }] }
-        let lines = split_on_byte(text, '\n')
+        let lines = split_lines(text)
+        let ends_open = !text.is_empty() && text.byte(text.len() - 1) != '\n'
         let h = Hunk { header: "@@ -0,0 +1,${lines.len()} @@", old_start: 0, old_count: 0, new_start: 1, new_count: lines.len() }
         for i in 0..lines.len() {
             h.lines.push(DiffLine { kind: .Add, old_line: .None, new_line: .Some(i + 1), text: lines[i].clone() })
         }
+        if ends_open { h.lines.push(DiffLine { kind: .NoNewline, text: "\\ No newline at end of file" }) }
+        if lines.is_empty() { return [FileDiff { old_path: "", new_path: path.clone(), is_new: true }] }
         return [FileDiff { old_path: "", new_path: path.clone(), is_new: true, hunks: [move h] }]
     }
-    let args: Vec<str> = if staged { ["diff", "--cached", "--", path.clone()] } else { ["diff", "--", path.clone()] }
+    let args: Vec<str> = ["diff"]
+    if staged { args.push("--cached") }
+    push_diff_flags(mut args)
+    args.push("--")
+    args.push(path.clone())
     let out = run_git(repo, args)?
     parse_unified_diff(out.stdout)
+}
+
+/// The UTC day of a Unix time in seconds, as `YYYY-MM-DD`. A commit can claim any time at all,
+/// so what doesn't fit a calendar is shown as nothing.
+pub fn day_of(secs: i64) -> str {
+    if secs <= 0 || secs > 253402300799 { return "" }
+    std.time.format_date(std.time.civil_from_days(secs / 86400))
 }
 
 /// Parses `git blame --porcelain` output into `BlameLine` entries.
@@ -375,7 +454,7 @@ pub fn parse_blame_porcelain(raw: str) -> Vec<BlameLine> {
                 oid: cur_oid.clone(),
                 short_oid,
                 author: auth,
-                date_short: if cur_ts > 0 { "$cur_ts" } else { "" },
+                date_short: if cur_ts > 0 { day_of(cur_ts) } else { "" },
                 text: line[1..line.len()].clone(),
             })
         } else if line.starts_with("author ") {

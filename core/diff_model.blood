@@ -2,23 +2,17 @@
 /// and minimal patch builder for hunk & line staging/unstaging in both modes.
 namespace vein_core
 
-priv fn split_lines_keep_content(s: str) -> Vec<str> {
+/// The lines of `s` without their `\n`. A `\r` stays: a patch must repeat the bytes of the file.
+priv fn split_lines(s: str) -> Vec<str> {
     let out: Vec<str> = []
     let start: u64 = 0
-    let i: u64 = 0
-    while i < s.len() {
+    for i in 0..s.len() {
         if s.byte(i) == '\n' {
-            let end = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
-            out.push(s[start..end].clone())
-            i += 1
-            start = i
-        } else {
-            i += 1
+            out.push(s[start..i].clone())
+            start = i + 1
         }
     }
-    if start < s.len() {
-        out.push(s[start..s.len()].clone())
-    }
+    if start < s.len() { out.push(s[start..s.len()].clone()) }
     out
 }
 
@@ -63,7 +57,9 @@ pub fn parse_hunk_header(line: str) -> Option<(u64, u64, u64, u64)> {
     .Some((old_s, old_c, new_s, new_c))
 }
 
-priv fn strip_ab_prefix(p: str) -> str {
+priv fn strip_ab_prefix(raw: str) -> str {
+    // git ends a name that has spaces with a tab.
+    let p = if raw.ends_with("\t") { raw[0..(raw.len() - 1)].clone() } else { raw.clone() }
     if p == "/dev/null" { return "" }
     if p.starts_with("a/") || p.starts_with("b/") { return p[2..p.len()].clone() }
     p.clone()
@@ -71,7 +67,7 @@ priv fn strip_ab_prefix(p: str) -> str {
 
 /// Parses multi-file unified `git diff` output into structured `FileDiff` entries.
 pub fn parse_unified_diff(raw: str) -> Vec<FileDiff> {
-    let lines = split_lines_keep_content(raw)
+    let lines = split_lines(raw)
     let files: Vec<FileDiff> = []
     let in_hunk = false
     let old_ln: u64 = 0
@@ -134,7 +130,11 @@ pub fn parse_unified_diff(raw: str) -> Vec<FileDiff> {
             files[fi].header_lines.push(line.clone())
         } else if line.starts_with("+++ ") {
             files[fi].new_path = strip_ab_prefix(line[4..line.len()].clone())
-            if line == "+++ /dev/null" { files[fi].is_deleted = true }
+            if line == "+++ /dev/null" {
+                // The file still has a name to show.
+                files[fi].is_deleted = true
+                files[fi].new_path = files[fi].old_path.clone()
+            }
             files[fi].header_lines.push(line.clone())
         } else if line.starts_with("new file mode") {
             files[fi].is_new = true
@@ -241,21 +241,42 @@ pub fn to_side_by_side(fd: FileDiff) -> Vec<SideBySideRow> {
     rows
 }
 
-priv fn patch_file_header(fd: FileDiff) -> str {
-    let old_p = if fd.is_new { "/dev/null" } else { "a/${if fd.old_path.is_empty() { fd.new_path } else { fd.old_path }}" }
-    let new_p = if fd.is_deleted { "/dev/null" } else { "b/${if fd.new_path.is_empty() { fd.old_path } else { fd.new_path }}" }
-    let out = ""
-    out.push("diff --git a/${if fd.new_path.is_empty() { fd.old_path } else { fd.new_path }} b/${if fd.new_path.is_empty() { fd.old_path } else { fd.new_path }}\n")
-    out.push("--- $old_p\n")
-    out.push("+++ $new_p\n")
+/// Header of a patch for `fd`. `keeps_old` and `keeps_new` say whether the file has lines on each
+/// side of this patch: staging part of a new or deleted file must not create or delete all of it.
+priv fn patch_file_header(fd: FileDiff, keeps_old: bool, keeps_new: bool) -> str {
+    let name_new = if fd.new_path.is_empty() { fd.old_path.clone() } else { fd.new_path.clone() }
+    let creates = fd.is_new && !keeps_old
+    let deletes = fd.is_deleted && !keeps_new
+    let out = "diff --git a/$name_new b/$name_new\n"
+    if creates { out.push("new file mode ${file_mode(fd, "new file mode ")}\n") }
+    if deletes { out.push("deleted file mode ${file_mode(fd, "deleted file mode ")}\n") }
+    out.push(if creates { "--- /dev/null\n" } else { "--- a/$name_new\n" })
+    out.push(if deletes { "+++ /dev/null\n" } else { "+++ b/$name_new\n" })
     out
+}
+
+priv fn file_mode(fd: FileDiff, prefix: str) -> str {
+    for l in fd.header_lines {
+        if l.starts_with(prefix) { return l[prefix.len()..l.len()].clone() }
+    }
+    "100644"
+}
+
+/// A patch is sent as text, so a line that isn't UTF-8 would reach the index changed.
+pub fn can_patch(fd: FileDiff) -> bool {
+    for h in fd.hunks {
+        for ln in h.lines {
+            if ln.text.contains("\u{FFFD}") { return false }
+        }
+    }
+    true
 }
 
 /// Builds a valid unified patch for staging or unstaging one complete hunk.
 pub fn build_hunk_patch(fd: FileDiff, hunk_idx: u64) -> Option<str> {
     if hunk_idx >= fd.hunks.len() { return .None }
     let h = fd.hunks[hunk_idx]
-    let out = patch_file_header(fd)
+    let out = patch_file_header(fd, h.old_count > 0, h.new_count > 0)
     out.push("@@ -${h.old_start},${h.old_count} +${h.new_start},${h.new_count} @@\n")
     for ln in h.lines {
         match ln.kind {
@@ -286,9 +307,13 @@ pub fn build_lines_patch(fd: FileDiff, hunk_idx: u64, selected_lines: [u64], rev
     let old_count: u64 = 0
     let new_count: u64 = 0
     let changed: u64 = 0
+    let kept = 0u64
     for i in 0..h.lines.len() {
         let ln = h.lines[i]
         let sel = is_line_selected(selected_lines, i)
+        // "\ No newline" speaks about the line before it, so it goes where that line goes.
+        if ln.kind == .NoNewline && body.len() == kept { continue }
+        kept = body.len()
         match ln.kind {
             .Context => {
                 body.push(" ")
@@ -335,7 +360,7 @@ pub fn build_lines_patch(fd: FileDiff, hunk_idx: u64, selected_lines: [u64], rev
         }
     }
     if changed == 0 { return .None }
-    let out = patch_file_header(fd)
+    let out = patch_file_header(fd, old_count > 0, new_count > 0)
     out.push("@@ -${h.old_start},$old_count +${h.new_start},$new_count @@\n")
     out.push(body)
     .Some(move out)

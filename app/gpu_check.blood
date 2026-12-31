@@ -1,0 +1,136 @@
+/// `vein --check DIR REPO` drives the real window code on the GPU without opening a window:
+/// it opens REPO, clicks, types and scrolls through `pkg/ui`'s own input path, prints each
+/// result with its timing and saves what the GPU drew as PNG files in DIR.
+/// It only reads REPO: nothing here stages, commits or touches the network, and it never saves
+/// settings.
+namespace vein
+
+const CHECK_W: f32 = 1440.0
+const CHECK_H: f32 = 944.0
+/// One frame at 60 fps.
+const FRAME_BUDGET_US: u64 = 16_666
+
+priv fn verdict(name: str, ok: bool, detail: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let mark = if ok { "PASS" } else { "FAIL" }
+    std.sys.Stdio.write_out("$mark  $name  ($detail)\n")?
+    ok
+}
+
+priv fn step(mut s: AppState, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    on(mut s, move m, mut c)
+    move c
+}
+
+priv fn ms_since(t0: u64) -> u64 { (std.perf.now_ns() - t0) / 1_000_000 }
+
+/// Draws `s` on the GPU, twice so that text measured in the first pass has its size.
+priv fn show(s: AppState, mut w: ui.Scene<Msg>, mut sh: ui.Window) needs { ui.WindowHost } {
+    w.invalidate()
+    let _ = w.step_host_with(s, mut sh, draw)
+    let k = w.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut w, k, false)
+}
+
+/// Microseconds a frame while the wheel turns 200 times over (x, y).
+priv fn scroll_cost(mut s: AppState, mut w: ui.Scene<Msg>, mut sh: ui.Window, x: f32, y: f32) -> u64 needs { ui.WindowHost, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    let t0 = std.perf.now_ns()
+    for _i in 0..200 {
+        w.input_with(mut s, .Wheel { x, y, dy: 47.0 }, draw, step)
+        let k = w.step_host_with(s, mut sh, draw)
+        let _ = sh.present_offscreen(mut w, k, false)
+    }
+    (std.perf.now_ns() - t0) / 200_000
+}
+
+priv fn click(mut s: AppState, mut w: ui.Scene<Msg>, mut sh: ui.Window, x: f32, y: f32) needs { ui.WindowHost, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    w.input_with(mut s, .Down { x, y }, draw, step)
+    w.input_with(mut s, .Up { x, y }, draw, step)
+    show(s, mut w, mut sh)
+}
+
+pub fn gpu_check(dir: str, repo: str) -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host } fails { std.sys.IoError } {
+    let sh = ui.Window.open(CHECK_W, CHECK_H, "Vein", .Dark, .Headless {})
+    if !sh.is_open() { std.sys.Stdio.write_out("FAIL  no renderer\n")?; return 2 }
+    defer sh.close()
+    let all = true
+    let fonts: u64 = 0
+    for (slot, spec) in font_specs() { if spec.ends_with(".ttf") && sh.font(slot, spec, 0u8) { fonts += 1 } }
+    all = verdict("IBM Plex", fonts == 5, "$fonts of 5 files")? && all
+    let w = ui.Scene.open<Msg>(512, CHECK_W, CHECK_H)
+    let s = AppState.new(vein_core.AppConfig.default(), .En)
+    s.persist = false
+    s.win_h = CHECK_H
+    s.now_s = std.sys.Clock.wall().ns / 1_000_000_000
+
+    let t0 = std.perf.now_ns()
+    open_repo_tab(mut s, repo, .Repo)
+    let opened = ms_since(t0)
+    show(s, mut w, mut sh)
+    let first = ms_since(t0)
+    all = verdict("open repository", s.tabs.len() == 1, "${s.error_notice} $opened ms")? && all
+    if s.tabs.is_empty() { return 1 }
+    all = verdict("first rows within 300 ms", first <= 300, "$first ms, ${s.tabs[0].commits.len()} commits")? && all
+    run_jobs_now(mut s)
+    let full = ms_since(t0)
+    show(s, mut w, mut sh)
+    all = verdict("full history within 2 s", s.tabs[0].history_full && full <= 2000, "$full ms, ${s.tabs[0].commits.len()} commits")? && all
+    all = verdict("saved main.png", sh.screenshot(std.path.join(dir, "main.png")), dir)? && all
+
+    // The wheel over the Graph and over the diff.
+    let us = scroll_cost(mut s, mut w, mut sh, 600.0, 250.0)
+    all = verdict("Graph scrolls at 60 fps", us <= FRAME_BUDGET_US, "$us us a frame, to ${s.tabs[0].graph_y}")? && all
+    all = verdict("saved graph-scrolled.png", sh.screenshot(std.path.join(dir, "graph-scrolled.png")), dir)? && all
+    s.tabs[0].graph_y = 0.0
+    let us = scroll_cost(mut s, mut w, mut sh, 600.0, 800.0)
+    all = verdict("diff scrolls at 60 fps", us <= FRAME_BUDGET_US, "$us us a frame, to ${s.tabs[0].diff_y}")? && all
+    s.tabs[0].diff_y = 0.0
+
+    // A click on the third row of the Graph is the second commit.
+    show(s, mut w, mut sh)
+    click(mut s, mut w, mut sh, 600.0, TAB_BAR_H + TOOLBAR_H + GRAPH_HEAD_H + GRAPH_ROW_H * 2.5)
+    all = verdict("click a commit", s.tabs[0].right_mode == .CommitDetails && s.tabs[0].selected_commit_idx == .Some(1), "${s.tabs[0].current_diffs.len()} files")? && all
+    all = verdict("saved commit.png", sh.screenshot(std.path.join(dir, "commit.png")), dir)? && all
+
+    on_now(mut s, .SelectPending)
+    on_now(mut s, .SetDiffMode { mode: .SideBySide })
+    show(s, mut w, mut sh)
+    all = verdict("saved side-by-side.png", sh.screenshot(std.path.join(dir, "side-by-side.png")), dir)? && all
+    on_now(mut s, .SetDiffMode { mode: .Unified })
+
+    // Typing in the description, with a dead key on the way.
+    show(s, mut w, mut sh)
+    let (ex, ey) = (CHECK_W - 200.0, CHECK_H - 160.0)
+    click(mut s, mut w, mut sh, ex, ey)
+    w.input_with(mut s, .Commit { text: "Ma" }, draw, step)
+    w.input_with(mut s, .Preedit { text: "´", cursor_start: 2, cursor_end: 2 }, draw, step)
+    let composing = s.tabs[0].commit_composing == "´"
+    w.input_with(mut s, .Commit { text: "ñana" }, draw, step)
+    all = verdict("type with a dead key", composing && s.tabs[0].commit_editor.text == "Mañana", "\"${s.tabs[0].commit_editor.text}\"")? && all
+    show(s, mut w, mut sh)
+    all = verdict("saved typing.png", sh.screenshot(std.path.join(dir, "typing.png")), dir)? && all
+
+    for (name, modal) in check_modals() {
+        on_now(mut s, .OpenModal { modal: modal.clone() })
+        show(s, mut w, mut sh)
+        all = verdict("saved $name.png", sh.screenshot(std.path.join(dir, "$name.png")), dir)? && all
+    }
+    on_now(mut s, .CloseModal)
+    if all { 0 } else { 1 }
+}
+
+priv fn check_modals() -> Vec<(str, Modal)> {
+    [
+        ("palette", .CommandPalette),
+        ("pick-branch", .PickBranch { action: .Merge }),
+        ("drop-menu", .BranchDrop { menu: BranchDropMenu { source_branch: "feature/x", target_branch: "main" } }),
+        ("create-branch", .CreateBranch),
+        ("pull-strategy", .PullStrategy),
+        ("force-push", .ConfirmRemote { action: .ForcePushWithLease { remote: "origin", branch: "main" } }),
+        ("settings", .Settings),
+    ]
+}
+
+priv fn on_now(mut s: AppState, move m: Msg) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    let c = ui.Cmds<Msg>.new()
+    on(mut s, move m, mut c)
+}
