@@ -1,0 +1,23 @@
+namespace vein_core
+
+test "parse_prs_json decodes PR fields and checks" {
+    let payload = "[{\"number\":42,\"title\":\"Add Graph glow\",\"body\":\"Details\",\"state\":\"OPEN\",\"author\":{\"login\":\"alice\"},\"headRefName\":\"feat/glow\",\"baseRefName\":\"main\",\"isDraft\":false,\"reviewDecision\":\"APPROVED\",\"url\":\"https://github.com/Zozi96/vein/pull/42\",\"statusCheckRollup\":[{\"name\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}]"
+    let prs = parse_prs_json(payload)?
+    assert prs.len() == 1
+    assert prs[0].number == 42
+    assert prs[0].author == "alice"
+    assert prs[0].head_ref == "feat/glow"
+    assert prs[0].checks.len() == 1
+    assert prs[0].checks[0].conclusion == "SUCCESS"
+}
+
+test "parse_issues_json decodes issues, labels, comments, and branch slug" {
+    let payload = "[{\"number\":7,\"title\":\"Fix UTF-8 Clicks & Scroll!\",\"body\":\"Body\",\"state\":\"OPEN\",\"author\":{\"login\":\"bob\"},\"labels\":[{\"name\":\"bug\"}],\"url\":\"https://github.com/Zozi96/vein/issues/7\",\"comments\":[{\"author\":{\"login\":\"carol\"},\"body\":\"Confirmed\",\"createdAt\":\"2026-12-30\"}]}]"
+    let issues = parse_issues_json(payload)?
+    assert issues.len() == 1
+    assert issues[0].number == 7
+    assert issues[0].labels[0] == "bug"
+    assert issues[0].comments.len() == 1
+    assert issues[0].comments[0].author == "carol"
+    assert suggested_branch_for_issue(7, issues[0].title) == "issue/7-fix-utf-8-clicks-scroll"
+}

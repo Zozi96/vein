@@ -1,0 +1,15 @@
+/// Vein core library: domain model, Graph/Lane layout, diff/side-by-side parser,
+/// syntax highlighting, UTF-8 editor buffer, EN/ES i18n, config, command palette,
+/// system `git` (>= 2.43) wrapper, Snapshot/Undo, conflict resolver, interactive rebase,
+/// submodules/worktrees/LFS, and optional `gh` CLI wrapper.
+Package {
+    name: "vein_core"
+    version: "0.1.0"
+    caps: [.Fs, .Process, .Env, .Clock, .Stdio]
+    test_caps: [.Fs, .Process, .Env, .Clock, .Stdio]
+    deps: [
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+    ]
+}

@@ -1,0 +1,215 @@
+/// Optional GitHub integration via the user's installed `gh` CLI (ADR-0003).
+/// Local workflows never depend on `gh`. Never stores tokens.
+namespace vein_core
+
+priv fn run_gh(repo: str, args: [str]) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let cmd = std.sys.Command {
+        program: "gh",
+        args: args.to_vec(),
+        cwd: repo.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60_000_000_000,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e =>
+        if e.kind is .NotFound { fail .GhNotInstalled } else { fail .IoFailed { detail: "gh exec: ${e.kind}" } }
+    }
+    let code = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1
+    }
+    if code != 0 {
+        let err = out.stderr.trim()
+        if err.contains("not logged into") || err.contains("gh auth login") || err.contains("401") {
+            fail .GhNotAuthenticated
+        }
+        fail .GhFailed { message: err.clone() }
+    }
+    out
+}
+
+/// Checks whether `gh` is installed and authenticated without throwing.
+pub fn check_gh_status() -> GhStatus needs { std.sys.Process, std.sys.Env } {
+    let res = try run_gh("", ["auth", "status"])
+    match res {
+        .Ok(_) => .Ready
+        .Err(e) => match e {
+            .GhNotInstalled => .NotInstalled
+            .GhNotAuthenticated => .NotAuthenticated
+            _ => .NotAuthenticated
+        }
+    }
+}
+
+priv fn author_login(c: std.json.Cursor) -> str {
+    if (c.opt_field("author") catch { std.json.Bad { .. } => .None }) is .Some(a) {
+        return a.str_or("login", "") catch { std.json.Bad { .. } => "" }
+    }
+    ""
+}
+
+pub fn parse_checks_json(raw: [u8]) -> Vec<PrCheck> {
+    let out: Vec<PrCheck> = []
+    let c = std.json.Cursor.new(raw)
+    while (c.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(item) {
+        let name = item.str_or("name", "") catch { std.json.Bad { .. } => "" }
+        let state = item.str_or("state", "") catch { std.json.Bad { .. } => "" }
+        let conclusion = item.str_or("conclusion", "") catch { std.json.Bad { .. } => "" }
+        let url = item.str_or("detailsUrl", "") catch { std.json.Bad { .. } => "" }
+        if !name.is_empty() {
+            out.push(PrCheck { name, state, conclusion, url })
+        }
+    }
+    out
+}
+
+pub fn parse_prs_json(raw: [u8]) -> Vec<PullRequest> fails { VeinError } {
+    let out: Vec<PullRequest> = []
+    let c = std.json.Cursor.new(raw)
+    let kind = c.kind() catch { std.json.Bad { .. } => fail .ParseFailed { detail: "invalid PR JSON" } }
+    if !(kind is .Array) {
+        fail .ParseFailed { detail: "expected PR JSON array" }
+    }
+    while (c.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(item) {
+        let num = item.u64_or("number", 0) catch { std.json.Bad { .. } => 0 }
+        let title = item.str_or("title", "") catch { std.json.Bad { .. } => "" }
+        let body = item.str_or("body", "") catch { std.json.Bad { .. } => "" }
+        let state = item.str_or("state", "OPEN") catch { std.json.Bad { .. } => "OPEN" }
+        let author = author_login(item)
+        let head_ref = item.str_or("headRefName", "") catch { std.json.Bad { .. } => "" }
+        let base_ref = item.str_or("baseRefName", "") catch { std.json.Bad { .. } => "" }
+        let is_draft = (item.opt_bool("isDraft") catch { std.json.Bad { .. } => .None }) ?? false
+        let review_decision = item.str_or("reviewDecision", "") catch { std.json.Bad { .. } => "" }
+        let url = item.str_or("url", "") catch { std.json.Bad { .. } => "" }
+        let checks: Vec<PrCheck> = []
+        if (item.opt_field("statusCheckRollup") catch { std.json.Bad { .. } => .None }) is .Some(cc0) {
+            let cc = cc0
+            while (cc.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(ch) {
+                let cn = ch.str_or("name", ch.str_or("context", "") catch { std.json.Bad { .. } => "" }) catch { std.json.Bad { .. } => "" }
+                let cs = ch.str_or("status", ch.str_or("state", "") catch { std.json.Bad { .. } => "" }) catch { std.json.Bad { .. } => "" }
+                let conc = ch.str_or("conclusion", "") catch { std.json.Bad { .. } => "" }
+                let cu = ch.str_or("detailsUrl", "") catch { std.json.Bad { .. } => "" }
+                if !cn.is_empty() {
+                    checks.push(PrCheck { name: cn, state: cs, conclusion: conc, url: cu })
+                }
+            }
+        }
+        out.push(PullRequest { number: num, title, body, state, author, head_ref, base_ref, is_draft, review_decision, url, checks })
+    }
+    out
+}
+
+pub fn parse_issues_json(raw: [u8]) -> Vec<GhIssue> fails { VeinError } {
+    let out: Vec<GhIssue> = []
+    let c = std.json.Cursor.new(raw)
+    let kind = c.kind() catch { std.json.Bad { .. } => fail .ParseFailed { detail: "invalid issues JSON" } }
+    if !(kind is .Array) {
+        fail .ParseFailed { detail: "expected issues JSON array" }
+    }
+    while (c.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(item) {
+        let num = item.u64_or("number", 0) catch { std.json.Bad { .. } => 0 }
+        let title = item.str_or("title", "") catch { std.json.Bad { .. } => "" }
+        let body = item.str_or("body", "") catch { std.json.Bad { .. } => "" }
+        let state = item.str_or("state", "OPEN") catch { std.json.Bad { .. } => "OPEN" }
+        let author = author_login(item)
+        let url = item.str_or("url", "") catch { std.json.Bad { .. } => "" }
+        let labels: Vec<str> = []
+        if (item.opt_field("labels") catch { std.json.Bad { .. } => .None }) is .Some(lc0) {
+            let lc = lc0
+            while (lc.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(lb) {
+                let ln = lb.str_or("name", "") catch { std.json.Bad { .. } => "" }
+                if !ln.is_empty() { labels.push(move ln) }
+            }
+        }
+        let comments: Vec<GhComment> = []
+        if (item.opt_field("comments") catch { std.json.Bad { .. } => .None }) is .Some(mc0) {
+            let mc = mc0
+            while (mc.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(cm) {
+                let ca = author_login(cm)
+                let cb = cm.str_or("body", "") catch { std.json.Bad { .. } => "" }
+                let cd = cm.str_or("createdAt", "") catch { std.json.Bad { .. } => "" }
+                comments.push(GhComment { author: ca, body: cb, created_at: cd })
+            }
+        }
+        out.push(GhIssue { number: num, title, body, state, author, labels, url, comments })
+    }
+    out
+}
+
+/// Generates a clean local Branch name slug from a GitHub Issue number and title.
+pub fn suggested_branch_for_issue(number: u64, title: str) -> str {
+    let slug = ""
+    let last_dash = false
+    for i in 0..title.len() {
+        let c = title.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            slug.push_byte(c + 32)
+            last_dash = false
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            slug.push_byte(c)
+            last_dash = false
+        } else if !last_dash && !slug.is_empty() {
+            slug.push_byte('-')
+            last_dash = true
+        }
+        if slug.len() >= 40 { break }
+    }
+    while slug.len() > 0 && slug.byte(slug.len() - 1) == '-' {
+        slug = slug[0..(slug.len() - 1)].clone()
+    }
+    if slug.is_empty() { "issue-$number" } else { "issue/$number-$slug" }
+}
+
+pub fn list_prs(repo: str) -> Vec<PullRequest> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_gh(repo, ["pr", "list", "--state", "open", "--limit", "50", "--json", "number,title,body,state,author,headRefName,baseRefName,isDraft,reviewDecision,url,statusCheckRollup"])?
+    parse_prs_json(out.stdout)?
+}
+
+pub fn create_pr(repo: str, title: str, body: str, base_branch: str) -> str needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let args: Vec<str> = ["pr", "create", "--title", title.clone(), "--body", body.clone()]
+    if !base_branch.is_empty() {
+        args.push("--base")
+        args.push(base_branch.clone())
+    }
+    let out = run_gh(repo, args)?
+    out.stdout.trim().clone()
+}
+
+pub fn checkout_pr(repo: str, number: u64) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_gh(repo, ["pr", "checkout", "$number"])?
+}
+
+pub fn approve_pr(repo: str, number: u64, body: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let args: Vec<str> = ["pr", "review", "$number", "--approve"]
+    if !body.trim().is_empty() {
+        args.push("--body")
+        args.push(body.clone())
+    }
+    let _ = run_gh(repo, args)?
+}
+
+pub fn add_pr_line_review(repo: str, number: u64, path: str, line: u64, body: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let msg = "[$path:$line] $body"
+    let _ = run_gh(repo, ["pr", "review", "$number", "--comment", "--body", msg])?
+}
+
+pub fn merge_pr(repo: str, number: u64, method: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let flag = if method == "squash" { "--squash" } else if method == "rebase" { "--rebase" } else { "--merge" }
+    let _ = run_gh(repo, ["pr", "merge", "$number", flag])?
+}
+
+pub fn list_issues(repo: str) -> Vec<GhIssue> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_gh(repo, ["issue", "list", "--state", "open", "--limit", "50", "--json", "number,title,body,state,author,labels,url,comments"])?
+    parse_issues_json(out.stdout)?
+}
+
+pub fn create_issue(repo: str, title: str, body: str) -> str needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_gh(repo, ["issue", "create", "--title", title.clone(), "--body", body.clone()])?
+    out.stdout.trim().clone()
+}
+
+pub fn comment_issue(repo: str, number: u64, body: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_gh(repo, ["issue", "comment", "$number", "--body", body.clone()])?
+}

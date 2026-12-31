@@ -1,0 +1,178 @@
+/// Vein desktop Git client entry point.
+/// - `vein` restores previous tabs from config.
+/// - `vein .` or `vein <path>` opens the given repository in a tab.
+/// - `vein --check` runs a headless self-check (no GPU window required) and exits 0 on pass.
+namespace vein
+
+priv fn make_sample_state() -> AppState {
+    let cfg = vein_core.AppConfig.default()
+    let s = AppState.new(cfg, .En)
+    s.mock_mode = true
+    let commits: Vec<vein_core.Commit> = [
+        vein_core.Commit { oid: "c3", short_oid: "c300001", parents: ["c1", "c2"], subject: "Merge feat/glow into main", body: "", author: "Vein", author_email: "dev@vein.local", timestamp: 100, date_short: "2026-12-30", refs: ["HEAD -> main"] },
+        vein_core.Commit { oid: "c2", short_oid: "c200002", parents: ["c1"], subject: "Add crimson Lane glow", body: "", author: "Vein", author_email: "dev@vein.local", timestamp: 90, date_short: "2026-12-30", refs: ["feat/glow"] },
+        vein_core.Commit { oid: "c1", short_oid: "c100003", parents: [], subject: "Initial commit", body: "", author: "Vein", author_email: "dev@vein.local", timestamp: 80, date_short: "2026-12-29", refs: ["v0.1.0"] },
+    ]
+    let rows = vein_core.compute_graph(commits, "c3")
+    let raw_diff = "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    println!(\"old\");\n+    println!(\"new\");\n+    println!(\"año\");\n }\n"
+    let diffs = vein_core.parse_unified_diff(raw_diff)
+    let tab = RepoTabState {
+        tab: vein_core.RepoTab { path: "/sample/vein", title: "vein", kind: .Repo },
+        commits,
+        graph_rows: rows,
+        branches: [
+            vein_core.Branch { name: "main", full_ref: "refs/heads/main", target_oid: "c3", is_remote: false, is_head: true },
+            vein_core.Branch { name: "feat/glow", full_ref: "refs/heads/feat/glow", target_oid: "c2", is_remote: false, is_head: false },
+            vein_core.Branch { name: "origin/main", full_ref: "refs/remotes/origin/main", target_oid: "c3", is_remote: true, is_head: false },
+        ],
+        tags: [vein_core.Tag { name: "v0.1.0", target_oid: "c1" }],
+        pending: vein_core.PendingChanges {
+            branch_name: "main",
+            head_oid: "c3",
+            files: [
+                vein_core.FileChange { path: "src/main.rs", staged: false, unstaged: true, kind: .Modified },
+                vein_core.FileChange { path: "README.md", staged: true, unstaged: false, kind: .Modified },
+            ],
+        },
+        selected_commit_idx: .Some(0),
+        selected_file_idx: .Some(0),
+        current_diffs: diffs,
+        diff_buffer: vein_core.Buffer { text: "fn main() {\n    println!(\"new\");\n    println!(\"año\");\n}\n// 5\n// 6\n// 7\n// 8\n// 9\n// 10\n// 11\n// 12\n// 13\n// 14\n// 15\n// 16\n// 17\n// 18\n// 19\n// 20\n// 21\n// 22\n// 23\n// 24\n// 25\n// 26\n" },
+        gh_status: .Ready,
+        prs: [vein_core.PullRequest { number: 1, title: "Dark theme polish", body: "", state: "OPEN", author: "zozi", head_ref: "feat/glow", base_ref: "main" }],
+        issues: [vein_core.GhIssue { number: 2, title: "Improve CJK click hit testing", body: "", state: "OPEN", author: "zozi" }],
+        rebase_onto: "c1",
+        rebase_items: [
+            vein_core.RebaseItem { oid: "c2", short_oid: "c200002", subject: "Add crimson Lane glow", action: .Pick },
+            vein_core.RebaseItem { oid: "c3", short_oid: "c300001", subject: "Merge feat/glow into main", action: .Squash },
+        ],
+        active_conflict: .Some(vein_core.parse_conflict_markers("src/main.rs", "fn main() {\n<<<<<<< HEAD\n    old();\n=======\n    new();\n>>>>>>> feat\n}\n", "", "", "")),
+    }
+    s.tabs.push(move tab)
+    s
+}
+
+priv fn self_check() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host } fails { std.sys.IoError } {
+    let scene = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state()
+
+    // 1. Default 4-pane Unified diff frame.
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    let ok = true
+    ok = ok && s.tabs.len() == 1 && s.config.diff_mode == .Unified
+
+    // 2. Switch to Side-by-Side diff and back.
+    let cmds = ui.Cmds<Msg>.new()
+    on(mut s, .SetDiffMode { mode: .SideBySide }, mut cmds)
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    ok = ok && s.config.diff_mode == .SideBySide
+
+    // 3. Multi-line commit editor typing + IME preedit + fractional scroll.
+    on(mut s, .EditorInsert { text: "Añade Snapshot" }, mut cmds)
+    on(mut s, .EditorCompose { text: "´" }, mut cmds)
+    ok = ok && s.tabs[0].commit_composing == "´"
+    on(mut s, .EditorInsert { text: "á" }, mut cmds)
+    ok = ok && s.tabs[0].commit_composing.is_empty()
+    on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.4 }, mut cmds)
+    on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.4 }, mut cmds)
+    on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.4 }, mut cmds)
+    ok = ok && s.tabs[0].diff_scroll.top == 1
+
+    // 4. Branch drag-and-drop opens menu instead of acting.
+    on(mut s, .BranchDragStart { name: "feat/glow" }, mut cmds)
+    on(mut s, .BranchDropOn { target: "main" }, mut cmds)
+    ok = ok && (s.modal is .BranchDrop { .. })
+
+    // 5. Render Command Palette, Rebase, Conflict Editor, and GitHub modals.
+    on(mut s, .OpenModal { modal: .CommandPalette }, mut cmds)
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    on(mut s, .OpenModal { modal: .InteractiveRebase }, mut cmds)
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    on(mut s, .OpenModal { modal: .ConflictEditor }, mut cmds)
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+    on(mut s, .OpenGitHub { show_issues: false }, mut cmds)
+    let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+    // 6. Local Discard uses Snapshot + Undo (no confirmation modal); remote op opens confirmation.
+    on(mut s, .DiscardAll, mut cmds)
+    ok = ok && s.tabs[0].undo.can_undo() && !(s.modal is .ConfirmRemote { .. })
+    on(mut s, .RequestForcePush, mut cmds)
+    ok = ok && (s.modal is .ConfirmRemote { .. })
+
+    if ok {
+        std.sys.Stdio.write_out("PASS  vein --check (headless pkg/ui + core self-check)\n")?
+        0
+    } else {
+        std.sys.Stdio.write_out("FAIL  vein --check\n")?
+        1
+    }
+}
+
+priv fn run_desktop(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host } {
+    let cfg_path = vein_core.config_path()
+    let cfg = vein_core.load_config(cfg_path)
+    let sys_loc = vein_core.detect_system_locale()
+    let s = AppState.new(cfg, sys_loc)
+
+    // Restore saved tabs (including submodules & worktrees) on launch.
+    let saved_tabs = s.config.tabs.clone()
+    let saved_active = s.config.active_tab
+    for i in 0..saved_tabs.len() {
+        open_repo_tab(mut s, saved_tabs[i].path, saved_tabs[i].kind)
+    }
+    if saved_active < s.tabs.len() {
+        s.active_tab = saved_active
+    }
+
+    // Handle CLI launch path (`vein .` or `vein <path>`).
+    if args.len() >= 1 && !args[0].is_empty() && !args[0].starts_with("--") {
+        let target = if args[0] == "." {
+            std.sys.Env.var_non_empty("PWD") ?? "."
+        } else {
+            args[0].clone()
+        }
+        open_repo_tab(mut s, target, .Repo)
+    }
+
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    while r.next(mut s,
+        { _s, mut sh => sh.window(ui.app.MAIN, "Vein", 1280.0, 820.0) },
+        { _id, st, mut v => draw(st, mut v) },
+        { mut st, move m, mut c => on(mut st, move m, mut c) }) {
+        // Drain clipboard write requests.
+        if s.copy_req is .Some(txt) {
+            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(txt) }
+            s.copy_req = .None
+        }
+        // Drain clipboard paste requests.
+        if s.want_paste {
+            s.want_paste = false
+            let got = ""
+            let _ = r.with_window(ui.app.MAIN) { mut sh => got = sh.clipboard_read() ?? "" }
+            if !got.is_empty() {
+                let _ = r.send(mut s, ui.app.MAIN, .EditorPaste { text: move got }) { mut st, move m, mut c => on(mut st, move m, mut c) }
+            }
+        }
+        // Periodic 10-minute background fetch (active tab only, toggleable).
+        let now = std.perf.now_ns()
+        if s.config.bg_fetch_enabled && now >= s.last_tick_ns + 30_000_000_000 {
+            let _ = r.send(mut s, ui.app.MAIN, .BackgroundTick { now_ns: now }) { mut st, move m, mut c => on(mut st, move m, mut c) }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() >= 1 && args[0] == "--check" {
+        return provide { ui.desktop.Host.Memory } { self_check()? }
+    }
+    provide { ui.WindowHost, ui.desktop.DesktopSys } {
+        provide { ui.desktop.Host.Live } {
+            run_desktop(args)
+        }
+    }
+}

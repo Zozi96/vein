@@ -1,0 +1,335 @@
+/// EN/ES localization following the system locale with an explicit override setting.
+/// Rule: Git objects and commands stay in English in Spanish too (e.g. "Crear branch").
+namespace vein_core
+
+@derive(Copy, Eq, Show)
+pub enum TextKey {
+    AppTitle,
+    TabNew,
+    WelcomeTitle,
+    WelcomeSubtitle,
+    OpenRepo,
+    OpenFolderPicker,
+    CloneRepo,
+    RecentRepos,
+    PathPlaceholder,
+    NoRecentRepos,
+    BtnFetch,
+    BtnPull,
+    BtnPush,
+    BtnForcePush,
+    BtnBranch,
+    BtnTag,
+    BtnStash,
+    BtnUndo,
+    BtnOpenTerminal,
+    BtnGitHub,
+    BtnPalette,
+    BtnSettings,
+    BtnCancel,
+    BtnConfirm,
+    BtnClose,
+    BtnCommit,
+    BtnAmend,
+    BtnDiscard,
+    BtnStage,
+    BtnUnstage,
+    BtnStageHunk,
+    BtnUnstageHunk,
+    BtnStageLines,
+    BtnUnstageLines,
+    BtnBlame,
+    BtnUnified,
+    BtnSideBySide,
+    BtnRebase,
+    BtnResolve,
+    BtnSave,
+    BtnContinue,
+    BtnAbort,
+    BtnSkip,
+    SectionBranches,
+    SectionRemoteBranches,
+    SectionTags,
+    SectionStashes,
+    SectionSubmodules,
+    SectionWorktrees,
+    SectionLfs,
+    SectionPendingChanges,
+    SectionStaged,
+    SectionUnstaged,
+    SectionUntracked,
+    SectionConflicted,
+    PaneGraph,
+    PaneDiff,
+    PaneCommitDetails,
+    PanePendingChanges,
+    CommitMessagePlaceholder,
+    NoCommitSelected,
+    NoFileSelected,
+    NoPendingChanges,
+    BinaryFileNotice,
+    LinuxBetaBadge,
+    BranchDropTitle,
+    BranchActionCheckout,
+    BranchActionMerge,
+    BranchActionRebaseOnto,
+    BranchActionCreate,
+    BranchActionRename,
+    BranchActionDeleteLocal,
+    BranchActionDeleteRemote,
+    ConfirmRemoteTitle,
+    ConfirmForcePushBody,
+    ConfirmDeleteRemoteBody,
+    ConfirmMergePrBody,
+    PullStrategyTitle,
+    PullStrategyBody,
+    PullOptionMerge,
+    PullOptionRebase,
+    PullRememberRepo,
+    AskPassTitle,
+    AskPassBody,
+    AskPassPlaceholder,
+    AskPassSubmit,
+    RebaseTitle,
+    RebaseActionPick,
+    RebaseActionReword,
+    RebaseActionSquash,
+    RebaseActionFixup,
+    RebaseActionDrop,
+    RebaseMoveUp,
+    RebaseMoveDown,
+    RebaseStart,
+    ConflictTitle,
+    ConflictOurs,
+    ConflictTheirs,
+    ConflictResult,
+    ConflictUseOurs,
+    ConflictUseTheirs,
+    ConflictUseBoth,
+    ConflictMarkResolved,
+    GitHubTitle,
+    GitHubPullRequests,
+    GitHubIssues,
+    GitHubUnavailable,
+    GitHubNotAuth,
+    PrCreate,
+    PrCheckout,
+    PrApprove,
+    PrMerge,
+    PrChecks,
+    PrReviewLine,
+    IssueCreate,
+    IssueComment,
+    IssueBranchFrom,
+    SettingsTitle,
+    SettingsLanguage,
+    SettingsLangSystem,
+    SettingsLangEn,
+    SettingsLangEs,
+    SettingsBgFetch,
+    SettingsDiffMode,
+    PalettePlaceholder,
+    SnapshotTakenNotice,
+    SnapshotRestoredNotice,
+    GitTooOldTitle,
+    LfsFetch,
+    LfsPull,
+    SubmoduleUpdate,
+    WorktreeAdd,
+    WorktreeOpenTab,
+    SubmoduleOpenTab,
+    SearchBranches,
+    CommitAuthor,
+    CommitParents,
+    CommitHash,
+    CommitDate,
+    StatusRebasing,
+    StatusMerging,
+    StatusDetached,
+    BgFetchEnabled,
+    BgFetchDisabled,
+}
+
+/// Resolves `.System` using `LC_ALL`, `LC_MESSAGES`, or `LANG` environment variables.
+pub fn resolve_locale(pref: Locale, lang_env: str) -> Locale {
+    match pref {
+        .En => .En
+        .Es => .Es
+        .System => {
+            let t = lang_env.trim()
+            if t.len() >= 2 {
+                let b0 = t.byte(0)
+                let b1 = t.byte(1)
+                if (b0 == 'e' || b0 == 'E') && (b1 == 's' || b1 == 'S') {
+                    return .Es
+                }
+            }
+            .En
+        }
+    }
+}
+
+/// Detects the active system locale from the environment.
+pub fn detect_system_locale() -> Locale needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("LC_ALL") is .Some(v) {
+        return resolve_locale(.System, v)
+    }
+    if std.sys.Env.var_non_empty("LC_MESSAGES") is .Some(v) {
+        return resolve_locale(.System, v)
+    }
+    if std.sys.Env.var_non_empty("LANG") is .Some(v) {
+        return resolve_locale(.System, v)
+    }
+    .En
+}
+
+/// Translates a UI key in English or Spanish while keeping Git nouns and commands in English.
+pub fn tr(loc: Locale, key: TextKey) -> str {
+    let es = loc is .Es
+    match key {
+        .AppTitle => "Vein"
+        .TabNew => if es { "Abrir" } else { "Open" }
+        .WelcomeTitle => if es { "Bienvenido a Vein" } else { "Welcome to Vein" }
+        .WelcomeSubtitle => if es { "Cliente Git de escritorio rápido y oscuro" } else { "Fast, dark-only desktop Git client" }
+        .OpenRepo => if es { "Abrir repositorio" } else { "Open repository" }
+        .OpenFolderPicker => if es { "Elegir carpeta…" } else { "Choose folder…" }
+        .CloneRepo => if es { "Clonar repositorio" } else { "Clone repository" }
+        .RecentRepos => if es { "Repositorios recientes" } else { "Recent repositories" }
+        .PathPlaceholder => if es { "/ruta/al/repositorio" } else { "/path/to/repository" }
+        .NoRecentRepos => if es { "No hay repositorios recientes" } else { "No recent repositories" }
+        .BtnFetch => "Fetch"
+        .BtnPull => "Pull"
+        .BtnPush => "Push"
+        .BtnForcePush => "Force push (with lease)"
+        .BtnBranch => if es { "Crear branch" } else { "Create branch" }
+        .BtnTag => if es { "Crear tag" } else { "Create tag" }
+        .BtnStash => "Stash"
+        .BtnUndo => if es { "Deshacer" } else { "Undo" }
+        .BtnOpenTerminal => if es { "Abrir en Terminal" } else { "Open in Terminal" }
+        .BtnGitHub => "GitHub"
+        .BtnPalette => if es { "Comandos" } else { "Commands" }
+        .BtnSettings => if es { "Ajustes" } else { "Settings" }
+        .BtnCancel => if es { "Cancelar" } else { "Cancel" }
+        .BtnConfirm => if es { "Confirmar" } else { "Confirm" }
+        .BtnClose => if es { "Cerrar" } else { "Close" }
+        .BtnCommit => if es { "Hacer commit" } else { "Commit" }
+        .BtnAmend => "Amend"
+        .BtnDiscard => if es { "Descartar" } else { "Discard" }
+        .BtnStage => "Stage"
+        .BtnUnstage => "Unstage"
+        .BtnStageHunk => "Stage hunk"
+        .BtnUnstageHunk => "Unstage hunk"
+        .BtnStageLines => if es { "Stage líneas" } else { "Stage lines" }
+        .BtnUnstageLines => if es { "Unstage líneas" } else { "Unstage lines" }
+        .BtnBlame => "Blame"
+        .BtnUnified => if es { "Unificado" } else { "Unified" }
+        .BtnSideBySide => if es { "Lado a lado" } else { "Side-by-side" }
+        .BtnRebase => "Rebase"
+        .BtnResolve => if es { "Resolver conflicto" } else { "Resolve conflict" }
+        .BtnSave => if es { "Guardar" } else { "Save" }
+        .BtnContinue => "Continue"
+        .BtnAbort => "Abort"
+        .BtnSkip => "Skip"
+        .SectionBranches => "Branches"
+        .SectionRemoteBranches => if es { "Branches remotos" } else { "Remote branches" }
+        .SectionTags => "Tags"
+        .SectionStashes => "Stash"
+        .SectionSubmodules => "Submodules"
+        .SectionWorktrees => "Worktrees"
+        .SectionLfs => "Git LFS"
+        .SectionPendingChanges => "Pending Changes"
+        .SectionStaged => "Staged"
+        .SectionUnstaged => "Unstaged"
+        .SectionUntracked => "Untracked"
+        .SectionConflicted => if es { "Con conflictos" } else { "Conflicted" }
+        .PaneGraph => "Graph"
+        .PaneDiff => "Diff"
+        .PaneCommitDetails => if es { "Detalles del commit" } else { "Commit details" }
+        .PanePendingChanges => "Pending Changes"
+        .CommitMessagePlaceholder => if es { "Mensaje del commit…" } else { "Commit message…" }
+        .NoCommitSelected => if es { "Selecciona un commit en el Graph" } else { "Select a commit in the Graph" }
+        .NoFileSelected => if es { "Selecciona un archivo para ver el diff" } else { "Select a file to view its diff" }
+        .NoPendingChanges => if es { "Sin Pending Changes" } else { "No Pending Changes" }
+        .BinaryFileNotice => if es { "Archivo binario (sin diff de texto)" } else { "Binary file (no text diff)" }
+        .LinuxBetaBadge => "Linux beta"
+        .BranchDropTitle => if es { "Acciones de branch" } else { "Branch actions" }
+        .BranchActionCheckout => "Checkout branch"
+        .BranchActionMerge => "Merge branch"
+        .BranchActionRebaseOnto => "Rebase onto branch"
+        .BranchActionCreate => if es { "Crear branch" } else { "Create branch" }
+        .BranchActionRename => if es { "Renombrar branch" } else { "Rename branch" }
+        .BranchActionDeleteLocal => if es { "Borrar branch local" } else { "Delete local branch" }
+        .BranchActionDeleteRemote => if es { "Borrar branch remoto" } else { "Delete remote branch" }
+        .ConfirmRemoteTitle => if es { "Confirmar operación remota" } else { "Confirm remote operation" }
+        .ConfirmForcePushBody => if es { "Se ejecutará push --force-with-lease en el remoto." } else { "This will run push --force-with-lease on the remote." }
+        .ConfirmDeleteRemoteBody => if es { "Se eliminará el branch del repositorio remoto." } else { "This will delete the branch from the remote repository." }
+        .ConfirmMergePrBody => if es { "Se hará merge del pull request en GitHub." } else { "This will merge the pull request on GitHub." }
+        .PullStrategyTitle => if es { "Elige cómo hacer pull" } else { "Choose how to pull" }
+        .PullStrategyBody => if es { "Este repositorio no tiene pull.rebase configurado." } else { "This repository has no pull.rebase setting configured." }
+        .PullOptionMerge => "Merge"
+        .PullOptionRebase => "Rebase"
+        .PullRememberRepo => if es { "Recordar para este repositorio" } else { "Remember for this repository" }
+        .AskPassTitle => if es { "Autenticación requerida" } else { "Authentication required" }
+        .AskPassBody => if es { "Vein nunca guarda contraseñas ni passphrases." } else { "Vein never stores passwords or passphrases." }
+        .AskPassPlaceholder => if es { "Contraseña o passphrase" } else { "Password or passphrase" }
+        .AskPassSubmit => if es { "Enviar una vez" } else { "Send once" }
+        .RebaseTitle => if es { "Rebase interactivo" } else { "Interactive rebase" }
+        .RebaseActionPick => "pick"
+        .RebaseActionReword => "reword"
+        .RebaseActionSquash => "squash"
+        .RebaseActionFixup => "fixup"
+        .RebaseActionDrop => "drop"
+        .RebaseMoveUp => if es { "Subir" } else { "Move up" }
+        .RebaseMoveDown => if es { "Bajar" } else { "Move down" }
+        .RebaseStart => if es { "Iniciar rebase" } else { "Start rebase" }
+        .ConflictTitle => if es { "Editor de conflictos (3 paneles)" } else { "Three-pane conflict editor" }
+        .ConflictOurs => "Ours"
+        .ConflictTheirs => "Theirs"
+        .ConflictResult => if es { "Resultado" } else { "Result" }
+        .ConflictUseOurs => if es { "Usar Ours" } else { "Use Ours" }
+        .ConflictUseTheirs => if es { "Usar Theirs" } else { "Use Theirs" }
+        .ConflictUseBoth => if es { "Usar ambos" } else { "Use Both" }
+        .ConflictMarkResolved => if es { "Marcar como resuelto" } else { "Mark resolved" }
+        .GitHubTitle => "GitHub (gh CLI)"
+        .GitHubPullRequests => "Pull Requests"
+        .GitHubIssues => "Issues"
+        .GitHubUnavailable => if es { "gh no está instalado; todo lo local sigue funcionando." } else { "gh is not installed; all local features continue to work." }
+        .GitHubNotAuth => if es { "gh no ha iniciado sesión (ejecuta gh auth login)." } else { "gh is not signed in (run gh auth login)." }
+        .PrCreate => if es { "Crear pull request" } else { "Create pull request" }
+        .PrCheckout => "Checkout PR"
+        .PrApprove => if es { "Aprobar PR" } else { "Approve PR" }
+        .PrMerge => "Merge PR"
+        .PrChecks => "Checks"
+        .PrReviewLine => if es { "Comentar línea" } else { "Review line" }
+        .IssueCreate => if es { "Crear issue" } else { "Create issue" }
+        .IssueComment => if es { "Comentar" } else { "Comment" }
+        .IssueBranchFrom => if es { "Crear branch desde issue" } else { "Create branch from issue" }
+        .SettingsTitle => if es { "Ajustes" } else { "Settings" }
+        .SettingsLanguage => if es { "Idioma" } else { "Language" }
+        .SettingsLangSystem => if es { "Sistema" } else { "System" }
+        .SettingsLangEn => "English"
+        .SettingsLangEs => "Español"
+        .SettingsBgFetch => if es { "Fetch en segundo plano cada 10 min (tab activo)" } else { "Background fetch every 10 min (active tab)" }
+        .SettingsDiffMode => if es { "Modo de diff por defecto" } else { "Default diff mode" }
+        .PalettePlaceholder => if es { "Buscar comando…" } else { "Search command…" }
+        .SnapshotTakenNotice => if es { "Snapshot creado antes de descartar Pending Changes" } else { "Snapshot created before discarding Pending Changes" }
+        .SnapshotRestoredNotice => if es { "Snapshot restaurado" } else { "Snapshot restored" }
+        .GitTooOldTitle => if es { "Versión de Git no compatible" } else { "Unsupported Git version" }
+        .LfsFetch => "LFS Fetch"
+        .LfsPull => "LFS Pull"
+        .SubmoduleUpdate => if es { "Actualizar submodule" } else { "Update submodule" }
+        .WorktreeAdd => if es { "Añadir worktree" } else { "Add worktree" }
+        .WorktreeOpenTab => if es { "Abrir worktree en tab" } else { "Open worktree in tab" }
+        .SubmoduleOpenTab => if es { "Abrir submodule en tab" } else { "Open submodule in tab" }
+        .SearchBranches => if es { "Filtrar branches…" } else { "Filter branches…" }
+        .CommitAuthor => if es { "Autor" } else { "Author" }
+        .CommitParents => if es { "Padres" } else { "Parents" }
+        .CommitHash => "Commit"
+        .CommitDate => if es { "Fecha" } else { "Date" }
+        .StatusRebasing => "Rebasing"
+        .StatusMerging => "Merging"
+        .StatusDetached => "Detached HEAD"
+        .BgFetchEnabled => if es { "Auto-fetch activo" } else { "Auto-fetch on" }
+        .BgFetchDisabled => if es { "Auto-fetch pausado" } else { "Auto-fetch off" }
+    }
+}

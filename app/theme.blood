@@ -1,0 +1,173 @@
+/// Dark-only Vein visual design tokens and canvas logo (two veins joining at a commit into a V).
+namespace vein
+
+pub const COLOR_BG: u32 = 0x150C0Eu32
+pub const COLOR_SURFACE: u32 = 0x1D1215u32
+pub const COLOR_ELEVATED: u32 = 0x26181Cu32
+pub const COLOR_HOVER: u32 = 0x2E1D22u32
+pub const COLOR_BORDER: u32 = 0x382126u32
+pub const COLOR_TEXT: u32 = 0xF5ECEDu32
+pub const COLOR_MUTED: u32 = 0xB8A1A6u32
+pub const COLOR_DIM: u32 = 0x876F74u32
+
+/// Main action crimson.
+pub const COLOR_CRIMSON: u32 = 0xB3132Fu32
+pub const COLOR_CRIMSON_HOVER: u32 = 0xC91A39u32
+/// Current Lane crimson (thicker + glow).
+pub const COLOR_CURRENT_LANE: u32 = 0xE8304Fu32
+pub const COLOR_SELECTION_BG: u32 = 0x6E182Cu32
+
+/// Diff colours chosen to stay distinct from brand crimson.
+pub const COLOR_REMOVED: u32 = 0xFF9466u32
+pub const COLOR_REMOVED_BG: u32 = 0x3B1B10u32
+pub const COLOR_ADDED: u32 = 0x5CC8B0u32
+pub const COLOR_ADDED_BG: u32 = 0x0D2E2Au32
+
+pub const FONT_FAMILY_SANS: str = "IBM Plex Sans"
+pub const FONT_FAMILY_MONO: str = "IBM Plex Mono"
+
+pub const DIFF_ROW_H: f32 = 20.0
+pub const GRAPH_ROW_H: f32 = 28.0
+pub const LANE_STEP: f32 = 16.0
+pub const EDITOR_ROW_H: f32 = 19.0
+pub const EDITOR_PAD: f32 = 8.0
+
+pub fn rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+pub fn rgba(hex: u32, alpha: f32) -> ui.Color {
+    ui.Color.from_rgb(hex, alpha)
+}
+
+/// Colour for a Graph Lane index. Index 0 is reserved for the current HEAD Lane (#E8304F).
+/// Remaining indices are distinct and avoid conflict with removed orange / added teal.
+pub fn lane_color_hex(color_idx: u64, is_current: bool) -> u32 {
+    if is_current || color_idx == 0 { return COLOR_CURRENT_LANE }
+    match color_idx % 10 {
+        1 => 0x6BA4FFu32 // cobalt
+        2 => 0xC792EAu32 // lavender
+        3 => 0xF7C948u32 // amber gold
+        4 => 0x89DDFFu32 // ice cyan
+        5 => 0xF071A8u32 // rose pink
+        6 => 0xA8C86Du32 // moss
+        7 => 0x9C8ADEu32 // periwinkle
+        8 => 0xD4A373u32 // sand
+        9 => 0x6FC2D0u32 // steel sky
+        _ => COLOR_CURRENT_LANE
+    }
+}
+
+/// Colour for a `pkg/syntax` token tone on dark surface.
+pub fn syntax_tone_color(tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Keyword => rgb(0xE87A96u32)
+        .StringLit => rgb(0x8FD6C3u32)
+        .Comment => rgb(0x7E676Du32)
+        .Number => rgb(0xF7C948u32)
+        .Type => rgb(0x9BC4FFu32)
+        .Function => rgb(0xF0C9A8u32)
+        .Property => rgb(0xD3B4F5u32)
+        .Parameter => rgb(0xE4C2C9u32)
+        .Variable => rgb(COLOR_TEXT)
+        .Constant => rgb(0xF7C948u32)
+        .Operator => rgb(0xD0B4BAu32)
+        .Punctuation => rgb(0xA68E93u32)
+        .Addition => rgb(COLOR_ADDED)
+        .Deletion => rgb(COLOR_REMOVED)
+        .Info => rgb(0x89DDFFu32)
+        _ => rgb(COLOR_TEXT)
+    }
+}
+
+pub fn font_sans(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+pub fn font_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+
+pub fn panel_style(bg: u32) -> ui.Style {
+    ui.Style { bg: .Some(rgb(bg)), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)), clip_children: true }
+}
+
+pub fn card_style(bg: u32, border: u32) -> ui.Style {
+    ui.Style { bg: .Some(rgb(bg)), border_w: 1.0, border: .Some(rgb(border)), radius: 6.0, clip_children: true }
+}
+
+pub fn btn_secondary_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(rgb(COLOR_ELEVATED)),
+        hover_bg: .Some(rgb(COLOR_HOVER)),
+        pressed_bg: .Some(rgb(0x3D262Cu32)),
+        border_w: 1.0,
+        border: .Some(rgb(COLOR_BORDER)),
+        color: .Some(rgb(COLOR_TEXT)),
+        radius: 5.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: font_sans(12.0),
+    }
+}
+
+pub fn btn_primary_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(rgb(COLOR_CRIMSON)),
+        hover_bg: .Some(rgb(COLOR_CRIMSON_HOVER)),
+        pressed_bg: .Some(rgb(0x8F0E25u32)),
+        color: .Some(rgb(0xFFFFFFu32)),
+        radius: 5.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        font: font_sans(12.0),
+    }
+}
+
+pub fn btn_danger_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(rgb(0x4D1E13u32)),
+        hover_bg: .Some(rgb(0x69291Au32)),
+        border_w: 1.0,
+        border: .Some(rgb(COLOR_REMOVED)),
+        color: .Some(rgb(COLOR_REMOVED)),
+        radius: 5.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: font_sans(12.0),
+    }
+}
+
+/// Draws the Vein logo: two veins joining at a commit node to form a V.
+pub fn draw_vein_logo(mut v: ui.View<Msg>, size: f32) {
+    v.canvas_static("vein_logo", ui.Size { w: size, h: size }) { mut c =>
+        let s = size
+        let top_y = s * 0.16
+        let join_x = s * 0.50
+        let join_y = s * 0.78
+        let left_x = s * 0.18
+        let right_x = s * 0.82
+        let glow = ui.canvas.StrokeStyle { width: 5.0, ink: rgba(COLOR_CURRENT_LANE, 0.25) }
+        let left_vein = ui.canvas.StrokeStyle { width: 2.4, ink: rgb(COLOR_CURRENT_LANE) }
+        let right_vein = ui.canvas.StrokeStyle { width: 2.4, ink: rgb(COLOR_CRIMSON) }
+        c.quad_bezier(
+            ui.canvas.Pt { x: left_x, y: top_y },
+            ui.canvas.Pt { x: left_x + s * 0.06, y: s * 0.52 },
+            ui.canvas.Pt { x: join_x, y: join_y },
+            glow,
+        )
+        c.quad_bezier(
+            ui.canvas.Pt { x: left_x, y: top_y },
+            ui.canvas.Pt { x: left_x + s * 0.06, y: s * 0.52 },
+            ui.canvas.Pt { x: join_x, y: join_y },
+            left_vein,
+        )
+        c.quad_bezier(
+            ui.canvas.Pt { x: right_x, y: top_y },
+            ui.canvas.Pt { x: right_x - s * 0.06, y: s * 0.52 },
+            ui.canvas.Pt { x: join_x, y: join_y },
+            right_vein,
+        )
+        // Commit node ring at the vertex of the V.
+        c.ring(
+            ui.canvas.Pt { x: join_x, y: join_y },
+            s * 0.12,
+            0.0,
+            6.2831853,
+            1.0,
+            ui.canvas.StrokeStyle { width: 2.2, ink: rgb(COLOR_CURRENT_LANE) },
+        )
+    }
+}

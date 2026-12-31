@@ -1,0 +1,41 @@
+namespace vein_core
+
+priv fn mk_commit(oid: str, parents: Vec<str>, refs: Vec<str>) -> Commit {
+    let short_oid = if oid.len() > 7 { oid[0..7].clone() } else { oid.clone() }
+    Commit { oid: oid.clone(), short_oid, parents: parents.clone(), subject: "msg", body: "", author: "A", author_email: "a@b", timestamp: 0, date_short: "2026-12-30", refs: refs.clone() }
+}
+
+test "graph marks HEAD lineage current and preserves lane colours without branch labels" {
+    let commits: Vec<Commit> = [
+        mk_commit("c4", ["c2", "c3"], ["HEAD -> main"]),
+        mk_commit("c3", ["c1"], []), // Deleted branch: no refs, still keeps its own Lane colour!
+        mk_commit("c2", ["c1"], []),
+        mk_commit("c1", [], []),
+    ]
+    let rows = compute_graph(commits, "c4")
+    assert rows.len() == 4
+    assert rows[0].is_current
+    assert rows[0].is_merge
+    assert rows[0].color_idx == 0
+    // c3 is on a secondary Lane with non-zero persistent colour.
+    assert !rows[1].is_current
+    assert rows[1].lane == 1
+    assert rows[1].color_idx > 0
+    // c2 continues HEAD's current Lane.
+    assert rows[2].is_current
+    assert rows[2].lane == 0
+    // c1 closes the root commit.
+    assert rows[3].is_current
+}
+
+test "graph handles 10,000 linear commits cleanly" {
+    let commits: Vec<Commit> = []
+    for i in 0..10000u64 {
+        let oid = "h$i"
+        let parents: Vec<str> = if i + 1 < 10000 { ["h${i + 1}"] } else { [] }
+        commits.push(mk_commit(oid, parents, []))
+    }
+    let rows = compute_graph(commits, "h0")
+    assert rows.len() == 10000
+    assert rows[9999].is_current
+}

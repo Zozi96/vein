@@ -1,0 +1,128 @@
+/// Complete command catalog for the Command Palette (Cmd/Ctrl+K).
+/// Rule: every draggable operation is also exposed here as a command.
+namespace vein_core
+
+@derive(Copy, Eq, Show)
+pub enum CommandId {
+    OpenRepo,
+    CloneRepo,
+    CloseTab,
+    OpenInTerminal,
+    Fetch,
+    Pull,
+    Push,
+    ForcePushWithLease,
+    ToggleBgFetch,
+    CreateBranch,
+    CheckoutBranch,
+    RenameBranch,
+    DeleteLocalBranch,
+    DeleteRemoteBranch,
+    MergeBranch,
+    RebaseOntoBranch,
+    InteractiveRebase,
+    CreateTag,
+    StageAll,
+    UnstageAll,
+    Commit,
+    AmendCommit,
+    DiscardPendingChanges,
+    UndoLast,
+    StashPush,
+    StashPop,
+    CherryPick,
+    RevertCommit,
+    ResolveConflicts,
+    ToggleDiffMode,
+    ToggleBlame,
+    OpenGitHubPrs,
+    OpenGitHubIssues,
+    CreatePr,
+    CreateIssue,
+    BranchFromIssue,
+    UpdateSubmodules,
+    AddWorktree,
+    LfsFetch,
+    LfsPull,
+    SwitchLangEn,
+    SwitchLangEs,
+    SwitchLangSystem,
+    OpenSettings,
+}
+
+@derive(Eq)
+pub struct CommandSpec {
+    pub id: CommandId,
+    pub title: str,
+    pub shortcut: str,
+}
+
+pub fn all_commands(loc: Locale) -> Vec<CommandSpec> {
+    let es = loc is .Es
+    [
+        CommandSpec { id: .OpenRepo, title: tr(loc, .OpenRepo), shortcut: "Cmd+O" },
+        CommandSpec { id: .CloneRepo, title: tr(loc, .CloneRepo), shortcut: "" },
+        CommandSpec { id: .CloseTab, title: if es { "Cerrar tab" } else { "Close tab" }, shortcut: "Cmd+W" },
+        CommandSpec { id: .OpenInTerminal, title: tr(loc, .BtnOpenTerminal), shortcut: "" },
+        CommandSpec { id: .Fetch, title: "Fetch", shortcut: "Cmd+Shift+F" },
+        CommandSpec { id: .Pull, title: "Pull", shortcut: "Cmd+Shift+P" },
+        CommandSpec { id: .Push, title: "Push", shortcut: "Cmd+Shift+U" },
+        CommandSpec { id: .ForcePushWithLease, title: "Force push (with lease)", shortcut: "" },
+        CommandSpec { id: .ToggleBgFetch, title: tr(loc, .SettingsBgFetch), shortcut: "" },
+        CommandSpec { id: .CreateBranch, title: tr(loc, .BranchActionCreate), shortcut: "Cmd+B" },
+        CommandSpec { id: .CheckoutBranch, title: tr(loc, .BranchActionCheckout), shortcut: "" },
+        CommandSpec { id: .RenameBranch, title: tr(loc, .BranchActionRename), shortcut: "" },
+        CommandSpec { id: .DeleteLocalBranch, title: tr(loc, .BranchActionDeleteLocal), shortcut: "" },
+        CommandSpec { id: .DeleteRemoteBranch, title: tr(loc, .BranchActionDeleteRemote), shortcut: "" },
+        CommandSpec { id: .MergeBranch, title: tr(loc, .BranchActionMerge), shortcut: "" },
+        CommandSpec { id: .RebaseOntoBranch, title: tr(loc, .BranchActionRebaseOnto), shortcut: "" },
+        CommandSpec { id: .InteractiveRebase, title: tr(loc, .RebaseTitle), shortcut: "" },
+        CommandSpec { id: .CreateTag, title: tr(loc, .BtnTag), shortcut: "" },
+        CommandSpec { id: .StageAll, title: if es { "Stage todo" } else { "Stage all" }, shortcut: "" },
+        CommandSpec { id: .UnstageAll, title: if es { "Unstage todo" } else { "Unstage all" }, shortcut: "" },
+        CommandSpec { id: .Commit, title: tr(loc, .BtnCommit), shortcut: "Cmd+Enter" },
+        CommandSpec { id: .AmendCommit, title: "Amend commit", shortcut: "" },
+        CommandSpec { id: .DiscardPendingChanges, title: if es { "Descartar Pending Changes (con Snapshot)" } else { "Discard Pending Changes (with Snapshot)" }, shortcut: "" },
+        CommandSpec { id: .UndoLast, title: tr(loc, .BtnUndo), shortcut: "Cmd+Z" },
+        CommandSpec { id: .StashPush, title: "Stash push", shortcut: "" },
+        CommandSpec { id: .StashPop, title: "Stash pop", shortcut: "" },
+        CommandSpec { id: .CherryPick, title: "Cherry-pick commit", shortcut: "" },
+        CommandSpec { id: .RevertCommit, title: "Revert commit", shortcut: "" },
+        CommandSpec { id: .ResolveConflicts, title: tr(loc, .ConflictTitle), shortcut: "" },
+        CommandSpec { id: .ToggleDiffMode, title: if es { "Alternar diff Unificado / Lado a lado" } else { "Toggle Unified / Side-by-side diff" }, shortcut: "Cmd+D" },
+        CommandSpec { id: .ToggleBlame, title: if es { "Alternar Blame" } else { "Toggle Blame" }, shortcut: "" },
+        CommandSpec { id: .OpenGitHubPrs, title: "GitHub: Pull Requests", shortcut: "" },
+        CommandSpec { id: .OpenGitHubIssues, title: "GitHub: Issues", shortcut: "" },
+        CommandSpec { id: .CreatePr, title: tr(loc, .PrCreate), shortcut: "" },
+        CommandSpec { id: .CreateIssue, title: tr(loc, .IssueCreate), shortcut: "" },
+        CommandSpec { id: .BranchFromIssue, title: tr(loc, .IssueBranchFrom), shortcut: "" },
+        CommandSpec { id: .UpdateSubmodules, title: tr(loc, .SubmoduleUpdate), shortcut: "" },
+        CommandSpec { id: .AddWorktree, title: tr(loc, .WorktreeAdd), shortcut: "" },
+        CommandSpec { id: .LfsFetch, title: tr(loc, .LfsFetch), shortcut: "" },
+        CommandSpec { id: .LfsPull, title: tr(loc, .LfsPull), shortcut: "" },
+        CommandSpec { id: .SwitchLangEn, title: "Language: English", shortcut: "" },
+        CommandSpec { id: .SwitchLangEs, title: "Idioma: Español", shortcut: "" },
+        CommandSpec { id: .SwitchLangSystem, title: if es { "Idioma: Sistema" } else { "Language: System" }, shortcut: "" },
+        CommandSpec { id: .OpenSettings, title: tr(loc, .SettingsTitle), shortcut: "Cmd+," },
+    ]
+}
+
+/// Fuzzy-ranks commands matching `query` via `pkg/fuzzy` (`CaseMode.Smart`).
+pub fn filter_commands(loc: Locale, query: str) -> Vec<CommandSpec> {
+    let all = all_commands(loc)
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return all }
+    let titles: Vec<str> = []
+    for cmd in all {
+        titles.push(cmd.title.clone())
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    let ranked = m.rank_lines(trimmed, titles, 25, .Fuzzy)
+    let out: Vec<CommandSpec> = []
+    for r in ranked {
+        if r.index < all.len() {
+            out.push(all[r.index].clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,44 @@
+namespace vein_core
+
+test "parse_unified_diff handles multiple files, hunks, and stats" {
+    let raw = "diff --git a/src/a.rs b/src/a.rs\nindex 111..222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    old();\n+    new1();\n+    new2();\n }\ndiff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n"
+    let files = parse_unified_diff(raw)
+    assert files.len() == 2
+    assert files[0].new_path == "src/a.rs"
+    assert files[0].hunks.len() == 1
+    let (adds, dels) = diff_stats(files[0])
+    assert adds == 2
+    assert dels == 1
+    assert files[1].is_binary
+}
+
+test "to_side_by_side preserves hunk and line back-references" {
+    let raw = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n keep\n-old\n+new\n tail\n"
+    let fd = parse_unified_diff(raw)[0]
+    let rows = to_side_by_side(fd)
+    // Header + keep + paired(old/new) + tail
+    assert rows.len() == 4
+    assert rows[0].is_hunk_header
+    assert rows[2].left_text == "old"
+    assert rows[2].right_text == "new"
+    assert rows[2].left_line == .Some(1)
+    assert rows[2].right_line == .Some(2)
+}
+
+test "build_lines_patch builds valid partial staging and reverse unstaging patches" {
+    let raw = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,4 @@\n line1\n+addA\n+addB\n line2\n"
+    let fd = parse_unified_diff(raw)[0]
+    let stage_p = build_lines_patch(fd, 0, [1], false)
+    assert stage_p is .Some(_)
+    if stage_p is .Some(p) {
+        assert p.contains("@@ -1,2 +1,3 @@")
+        assert p.contains("+addA\n")
+        assert !p.contains("+addB\n")
+    }
+    let unstage_p = build_lines_patch(fd, 0, [2], true)
+    assert unstage_p is .Some(_)
+    if unstage_p is .Some(p) {
+        assert p.contains(" addA\n")
+        assert p.contains("+addB\n")
+    }
+}

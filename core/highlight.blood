@@ -1,0 +1,41 @@
+/// Syntax highlighting bridge strictly limited to languages `pkg/syntax` supports.
+/// Unsupported file extensions return plain single-tone spans.
+namespace vein_core
+
+priv fn file_extension_lower(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '.' && path.byte(i - 1) != '/' { i -= 1 }
+    if i == 0 || path.byte(i - 1) != '.' { return "" }
+    let raw = path[i..path.len()]
+    let out = ""
+    for j in 0..raw.len() {
+        let c = raw.byte(j)
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out
+}
+
+/// Returns the `pkg/syntax` language name for `path`, or `""` when unsupported.
+pub fn syntax_lang_for_path(path: str) -> str {
+    let ext = file_extension_lower(path)
+    if ext.is_empty() { return "" }
+    let lang = syntax.lang_from_name(ext)
+    match lang {
+        .Plain => ""
+        .Generic => ""
+        _ => ext
+    }
+}
+
+/// Highlights a single line using `pkg/syntax` when supported; plain span otherwise.
+pub fn highlight_line(path: str, line: str) -> Vec<syntax.Span> {
+    let name = syntax_lang_for_path(path)
+    if name.is_empty() {
+        if line.is_empty() { return [] }
+        return [syntax.Span { start: 0, end: line.len(), tone: .Plain }]
+    }
+    let lexer = syntax.start(name)
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut spans)
+    spans
+}

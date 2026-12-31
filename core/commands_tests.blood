@@ -1,0 +1,14 @@
+namespace vein_core
+
+test "command palette fuzzy-filters localized commands including draggable actions" {
+    let all = all_commands(.En)
+    assert all.len() >= 35
+    let merge_hits = filter_commands(.En, "mrg br")
+    assert merge_hits.len() > 0
+    assert merge_hits[0].id == .MergeBranch
+    let rebase_hits = filter_commands(.Es, "rebase int")
+    assert rebase_hits.len() > 0
+    assert rebase_hits[0].id == .InteractiveRebase
+    let empty_hits = filter_commands(.En, "")
+    assert empty_hits.len() == all.len()
+}

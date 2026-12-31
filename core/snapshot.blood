@@ -1,0 +1,178 @@
+/// Recoverable Snapshots and local Undo stack.
+/// Snapshots live under `<git-dir>/vein-snapshots/<id>/` and NEVER touch `git stash`.
+namespace vein_core
+
+priv fn ensure_dir_chain(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cur = ""
+    let pos: u64 = 0
+    if dir.len() > 0 && dir.byte(0) == '/' {
+        cur.push("/")
+        pos = 1
+    }
+    while pos < dir.len() {
+        let start = pos
+        while pos < dir.len() && dir.byte(pos) != '/' { pos += 1 }
+        if pos > start {
+            if cur.len() > 1 || (cur.len() == 1 && cur.byte(0) != '/') { cur.push("/") }
+            cur.push(dir[start..pos])
+            if !(std.sys.Fs.exists(cur)?) {
+                std.sys.Fs.create_dir(cur)?
+            }
+        }
+        pos += 1
+    }
+}
+
+priv fn parent_of_path(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    if i <= 1 { return "" }
+    path[0..(i - 1)].clone()
+}
+
+/// Captures a recoverable Snapshot of Pending Changes (staged diff, unstaged diff, and untracked files).
+pub fn take_snapshot(repo: str, label: str, paths: [str]) -> Snapshot needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { VeinError } {
+    let gd = git_dir_of(repo)?
+    let now_ns = std.perf.now_ns()
+    let wall = std.sys.Clock.wall()
+    let id = "snap-${wall.ns}-$now_ns"
+    let dir = std.path.join(gd, "vein-snapshots/$id")
+    ensure_dir_chain(dir) catch { e => fail .IoFailed { detail: "snapshot mkdir ${e.path}: ${e.kind}" } }
+
+    let status = git_status(repo)?
+    let target_paths: Vec<str> = []
+    if paths.is_empty() {
+        for f in status.files { target_paths.push(f.path.clone()) }
+    } else {
+        for p in paths { target_paths.push(p.clone()) }
+    }
+
+    let tracked: Vec<str> = []
+    let untracked: Vec<str> = []
+    for p in target_paths {
+        let is_un = false
+        for f in status.files {
+            if f.path == p && f.kind == .Untracked { is_un = true }
+        }
+        if is_un { untracked.push(p.clone()) } else { tracked.push(p.clone()) }
+    }
+
+    let has_staged = false
+    let has_unstaged = false
+    if !tracked.is_empty() {
+        let s_args: Vec<str> = ["diff", "--cached", "--binary", "--"]
+        for p in tracked { s_args.push(p.clone()) }
+        let s_out = run_git(repo, s_args)?
+        if !s_out.stdout.is_empty() {
+            has_staged = true
+            std.sys.Fs.write_atomic(std.path.join(dir, "staged.patch"), s_out.stdout) catch { e => fail .IoFailed { detail: "${e.kind}" } }
+        }
+        let u_args: Vec<str> = ["diff", "--binary", "--"]
+        for p in tracked { u_args.push(p.clone()) }
+        let u_out = run_git(repo, u_args)?
+        if !u_out.stdout.is_empty() {
+            has_unstaged = true
+            std.sys.Fs.write_atomic(std.path.join(dir, "unstaged.patch"), u_out.stdout) catch { e => fail .IoFailed { detail: "${e.kind}" } }
+        }
+    }
+
+    let untracked_manifest = ""
+    let untracked_count: u64 = 0
+    for idx in 0..untracked.len() {
+        let rel = untracked[idx]
+        let src = std.path.join(repo, rel)
+        if std.sys.Fs.exists(src) catch { _ => false } {
+            let dst = std.path.join(dir, "untracked_$idx.bin")
+            let _ = std.sys.Fs.copy_file(src, dst) catch { e => fail .IoFailed { detail: "snapshot copy ${e.path}: ${e.kind}" } }
+            untracked_manifest.push("$idx\t$rel\n")
+            untracked_count += 1
+        }
+    }
+    if untracked_count > 0 {
+        std.sys.Fs.write_atomic(std.path.join(dir, "untracked.tsv"), untracked_manifest) catch { e => fail .IoFailed { detail: "${e.kind}" } }
+    }
+
+    Snapshot {
+        id,
+        created_at: wall.ns,
+        label: label.clone(),
+        paths: move target_paths,
+        dir,
+        has_staged,
+        has_unstaged,
+        untracked_count,
+    }
+}
+
+/// Restores a previously captured Snapshot (staged patch, unstaged patch, and untracked files).
+pub fn restore_snapshot(repo: str, snap: Snapshot) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    if snap.has_staged {
+        let p = std.sys.Fs.read_text(std.path.join(snap.dir, "staged.patch")) catch {
+            std.sys.IoError { kind, path } => fail .IoFailed { detail: "$path: $kind" }
+            std.Malformed { .. } => fail .IoFailed { detail: "malformed staged patch" }
+        }
+        let _ = run_git_with_stdin(repo, ["apply", "--cached", "--whitespace=nowarn", "-"], p)?
+    }
+    if snap.has_unstaged {
+        let p = std.sys.Fs.read_text(std.path.join(snap.dir, "unstaged.patch")) catch {
+            std.sys.IoError { kind, path } => fail .IoFailed { detail: "$path: $kind" }
+            std.Malformed { .. } => fail .IoFailed { detail: "malformed unstaged patch" }
+        }
+        let _ = run_git_with_stdin(repo, ["apply", "--whitespace=nowarn", "-"], p)?
+    }
+    if snap.untracked_count > 0 {
+        let manifest = std.sys.Fs.read_text(std.path.join(snap.dir, "untracked.tsv")) catch {
+            std.sys.IoError { kind, path } => fail .IoFailed { detail: "$path: $kind" }
+            std.Malformed { .. } => fail .IoFailed { detail: "malformed untracked manifest" }
+        }
+        for line in manifest.split("\n") {
+            if line.trim().is_empty() { continue }
+            if (try line.find("\t")).ok() is .Some(pos) {
+                let idx_s = line[0..pos]
+                let rel = line[(pos + 1)..line.len()].clone()
+                let src = std.path.join(snap.dir, "untracked_$idx_s.bin")
+                let dst = std.path.join(repo, rel)
+                let parent = parent_of_path(dst)
+                if !parent.is_empty() {
+                    ensure_dir_chain(parent) catch { e => fail .IoFailed { detail: "${e.path}: ${e.kind}" } }
+                }
+                let _ = std.sys.Fs.copy_file(src, dst) catch { e => fail .IoFailed { detail: "${e.path}: ${e.kind}" } }
+            }
+        }
+    }
+}
+
+/// Takes a Snapshot, then discards `paths`, returning the UndoAction to restore them.
+pub fn discard_with_snapshot(repo: str, label: str, paths: [str]) -> UndoAction needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { VeinError } {
+    let snap = take_snapshot(repo, label, paths)?
+    discard_files(repo, paths)?
+    .RestoreSnapshot { snapshot: move snap }
+}
+
+/// LIFO stack of reversible local operations.
+@derive(Eq)
+pub struct UndoStack {
+    pub items: Vec<UndoAction> = [],
+}
+
+pub fn UndoStack.push(mut u: UndoStack, move action: UndoAction) {
+    u.items.push(move action)
+}
+
+pub fn UndoStack.can_undo(u: UndoStack) -> bool {
+    !u.items.is_empty()
+}
+
+pub fn UndoStack.pop_and_apply(mut u: UndoStack, repo: str) -> Option<UndoAction> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    let action = u.items.pop() catch { std.NotFound => return .None }
+    match action {
+        .RestoreSnapshot { snapshot } => restore_snapshot(repo, snapshot)?
+        .ResetSoft { prev_head, .. } => { let _ = run_git(repo, ["reset", "--soft", prev_head.clone()])? }
+        .RecreateBranch { name, oid } => { let _ = run_git(repo, ["branch", name.clone(), oid.clone()])? }
+        .RenameBranchBack { from_name, to_name } => rename_branch(repo, from_name, to_name)?
+        .UnstageFile { path } => unstage_file(repo, path)?
+        .StageFile { path } => stage_file(repo, path)?
+        .RestoreTag { name, oid } => { let _ = run_git(repo, ["tag", name.clone(), oid.clone()])? }
+    }
+    .Some(move action)
+}

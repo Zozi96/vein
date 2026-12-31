@@ -1,0 +1,426 @@
+/// Vein core domain types.
+/// Follows `GLOSSARY.md` vocabulary strictly:
+/// Graph, Lane, Branch, Pending Changes, Snapshot.
+namespace vein_core
+
+pub fn version() -> str { "0.1.0" }
+
+@derive(Copy, Eq, Show)
+pub enum Locale {
+    System,
+    En,
+    Es,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiffMode {
+    Unified,
+    SideBySide,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RightPaneMode {
+    CommitDetails,
+    PendingChanges,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TabKind {
+    Repo,
+    Submodule,
+    Worktree,
+}
+
+@derive(Eq)
+pub struct RepoTab {
+    pub path: str,
+    pub title: str,
+    pub kind: TabKind = .Repo,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PullStrategy {
+    Unset,
+    Merge,
+    Rebase,
+    FastForwardOnly,
+}
+
+@derive(Eq)
+pub struct Commit {
+    pub oid: str,
+    pub short_oid: str,
+    pub parents: Vec<str>,
+    pub subject: str,
+    pub body: str,
+    pub author: str,
+    pub author_email: str,
+    pub timestamp: i64,
+    pub date_short: str,
+    pub refs: Vec<str>,
+}
+
+@derive(Eq)
+pub struct Branch {
+    pub name: str,
+    pub full_ref: str,
+    pub target_oid: str,
+    pub is_remote: bool,
+    pub is_head: bool,
+    pub upstream: str = "",
+    pub ahead: u64 = 0,
+    pub behind: u64 = 0,
+}
+
+@derive(Eq)
+pub struct Tag {
+    pub name: str,
+    pub target_oid: str,
+}
+
+@derive(Eq)
+pub struct Remote {
+    pub name: str,
+    pub fetch_url: str,
+    pub push_url: str,
+}
+
+/// Directed segment connecting commit rows across Lanes inside the Graph.
+@derive(Copy, Eq)
+pub struct GraphEdge {
+    pub from_lane: u64,
+    pub to_lane: u64,
+    pub color_idx: u64,
+    pub is_current: bool,
+    pub is_merge: bool,
+}
+
+/// Visual layout for one commit row inside the Graph.
+@derive(Eq)
+pub struct GraphRow {
+    pub commit_idx: u64,
+    pub lane: u64,
+    pub color_idx: u64,
+    pub is_current: bool,
+    pub is_merge: bool,
+    pub max_lanes: u64,
+    pub active_lanes: Vec<u64>,
+    pub active_colors: Vec<u64>,
+    pub active_current: Vec<bool>,
+    pub top_edges: Vec<GraphEdge>,
+    pub bottom_edges: Vec<GraphEdge>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileStatusKind {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Copied,
+    Untracked,
+    Conflicted,
+    TypeChanged,
+}
+
+@derive(Eq)
+pub struct FileChange {
+    pub path: str,
+    pub old_path: str = "",
+    pub staged: bool,
+    pub unstaged: bool,
+    pub kind: FileStatusKind,
+    pub additions: u64 = 0,
+    pub deletions: u64 = 0,
+}
+
+/// Everything in the working folder or the index not yet in a commit, staged or not.
+@derive(Eq)
+pub struct PendingChanges {
+    pub branch_name: str = "",
+    pub head_oid: str = "",
+    pub upstream: str = "",
+    pub ahead: u64 = 0,
+    pub behind: u64 = 0,
+    pub detached: bool = false,
+    pub rebasing: bool = false,
+    pub merging: bool = false,
+    pub cherry_picking: bool = false,
+    pub reverting: bool = false,
+    pub files: Vec<FileChange> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiffLineKind {
+    Context,
+    Add,
+    Del,
+    Meta,
+    NoNewline,
+}
+
+@derive(Eq)
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<u64> = .None,
+    pub new_line: Option<u64> = .None,
+    pub text: str,
+}
+
+@derive(Eq)
+pub struct Hunk {
+    pub header: str,
+    pub old_start: u64,
+    pub old_count: u64,
+    pub new_start: u64,
+    pub new_count: u64,
+    pub lines: Vec<DiffLine> = [],
+}
+
+@derive(Eq)
+pub struct FileDiff {
+    pub old_path: str,
+    pub new_path: str,
+    pub is_binary: bool = false,
+    pub is_rename: bool = false,
+    pub is_new: bool = false,
+    pub is_deleted: bool = false,
+    pub header_lines: Vec<str> = [],
+    pub hunks: Vec<Hunk> = [],
+}
+
+/// A single row in side-by-side diff mode with back-references to the source hunk and line.
+@derive(Eq)
+pub struct SideBySideRow {
+    pub is_hunk_header: bool = false,
+    pub header: str = "",
+    pub left_num: Option<u64> = .None,
+    pub left_text: str = "",
+    pub left_kind: DiffLineKind = .Context,
+    pub left_hunk: Option<u64> = .None,
+    pub left_line: Option<u64> = .None,
+    pub right_num: Option<u64> = .None,
+    pub right_text: str = "",
+    pub right_kind: DiffLineKind = .Context,
+    pub right_hunk: Option<u64> = .None,
+    pub right_line: Option<u64> = .None,
+}
+
+@derive(Eq)
+pub struct BlameLine {
+    pub line_no: u64,
+    pub oid: str,
+    pub short_oid: str,
+    pub author: str,
+    pub date_short: str,
+    pub text: str,
+}
+
+/// A recoverable copy of Pending Changes taken before discarding them (never uses git stash).
+@derive(Eq)
+pub struct Snapshot {
+    pub id: str,
+    pub created_at: i64,
+    pub label: str,
+    pub paths: Vec<str>,
+    pub dir: str,
+    pub has_staged: bool = false,
+    pub has_unstaged: bool = false,
+    pub untracked_count: u64 = 0,
+}
+
+@derive(Eq)
+pub enum UndoAction {
+    RestoreSnapshot { snapshot: Snapshot },
+    ResetSoft { prev_head: str, label: str },
+    RecreateBranch { name: str, oid: str },
+    RenameBranchBack { from_name: str, to_name: str },
+    UnstageFile { path: str },
+    StageFile { path: str },
+    RestoreTag { name: str, oid: str },
+}
+
+@derive(Eq)
+pub struct StashEntry {
+    pub index: u64,
+    pub reference: str,
+    pub message: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConflictChoice {
+    Unresolved,
+    Ours,
+    Theirs,
+    BothOursFirst,
+    BothTheirsFirst,
+    Custom,
+}
+
+@derive(Eq)
+pub struct ConflictHunk {
+    pub id: u64,
+    pub start_line: u64,
+    pub base_text: str,
+    pub ours_text: str,
+    pub theirs_text: str,
+    pub choice: ConflictChoice = .Unresolved,
+    pub custom_text: str = "",
+}
+
+@derive(Eq)
+pub struct ConflictFile {
+    pub path: str,
+    pub base_full: str,
+    pub ours_full: str,
+    pub theirs_full: str,
+    pub prefix_segments: Vec<str>,
+    pub hunks: Vec<ConflictHunk>,
+    pub suffix_text: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RebaseAction {
+    Pick,
+    Reword,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+@derive(Eq)
+pub struct RebaseItem {
+    pub oid: str,
+    pub short_oid: str,
+    pub subject: str,
+    pub new_message: str = "",
+    pub action: RebaseAction = .Pick,
+}
+
+@derive(Eq)
+pub struct Submodule {
+    pub name: str,
+    pub path: str,
+    pub oid: str,
+    pub status: str,
+    pub initialized: bool,
+}
+
+@derive(Eq)
+pub struct Worktree {
+    pub path: str,
+    pub head_oid: str,
+    pub branch: str,
+    pub is_main: bool,
+    pub is_detached: bool,
+    pub is_bare: bool,
+}
+
+@derive(Eq)
+pub struct LfsFile {
+    pub path: str,
+    pub oid: str,
+    pub downloaded: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GhStatus {
+    Ready,
+    NotInstalled,
+    NotAuthenticated,
+}
+
+@derive(Eq)
+pub struct PrCheck {
+    pub name: str,
+    pub state: str,
+    pub conclusion: str,
+    pub url: str = "",
+}
+
+@derive(Eq)
+pub struct PrReviewComment {
+    pub path: str,
+    pub line: u64,
+    pub body: str,
+    pub author: str,
+}
+
+@derive(Eq)
+pub struct PullRequest {
+    pub number: u64,
+    pub title: str,
+    pub body: str,
+    pub state: str,
+    pub author: str,
+    pub head_ref: str,
+    pub base_ref: str,
+    pub is_draft: bool = false,
+    pub review_decision: str = "",
+    pub url: str = "",
+    pub checks: Vec<PrCheck> = [],
+    pub comments: Vec<PrReviewComment> = [],
+}
+
+@derive(Eq)
+pub struct GhComment {
+    pub author: str,
+    pub body: str,
+    pub created_at: str,
+}
+
+@derive(Eq)
+pub struct GhIssue {
+    pub number: u64,
+    pub title: str,
+    pub body: str,
+    pub state: str,
+    pub author: str,
+    pub labels: Vec<str> = [],
+    pub url: str = "",
+    pub comments: Vec<GhComment> = [],
+}
+
+/// Only remote-mutating actions ever show a confirmation dialog.
+@derive(Eq)
+pub enum ConfirmAction {
+    ForcePushWithLease { remote: str, branch: str },
+    DeleteRemoteBranch { remote: str, branch: str },
+    MergePullRequest { number: u64, title: str, method: str },
+}
+
+/// Typed errors returned by core Git, GitHub, config, and validation layers.
+@derive(Eq, Show)
+pub enum VeinError {
+    GitNotFound,
+    GitTooOld { found: str, required: str },
+    GitFailed { command: str, code: i32, stderr: str },
+    AuthRequired { prompt: str },
+    NotARepo { path: str },
+    GhNotInstalled,
+    GhNotAuthenticated,
+    GhFailed { message: str },
+    IoFailed { detail: str },
+    ParseFailed { detail: str },
+    InvalidInput { detail: str },
+    NotFound { detail: str },
+    Conflict { detail: str },
+}
+
+pub fn VeinError.message(e: VeinError) -> str {
+    match e {
+        .GitNotFound => "git executable not found on PATH"
+        .GitTooOld { found, required } => "Git $found is too old; Vein requires Git $required or newer"
+        .GitFailed { command, code, stderr } => "git $command failed (exit $code): $stderr"
+        .AuthRequired { prompt } => "Authentication required: $prompt"
+        .NotARepo { path } => "Not a Git repository: $path"
+        .GhNotInstalled => "GitHub CLI (gh) is not installed"
+        .GhNotAuthenticated => "GitHub CLI (gh) is not signed in"
+        .GhFailed { message } => "gh failed: $message"
+        .IoFailed { detail } => "I/O error: $detail"
+        .ParseFailed { detail } => "Parse error: $detail"
+        .InvalidInput { detail } => "Invalid input: $detail"
+        .NotFound { detail } => "Not found: $detail"
+        .Conflict { detail } => "Conflict: $detail"
+    }
+}

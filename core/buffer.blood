@@ -1,0 +1,312 @@
+/// Multi-line UTF-8 text buffer and scrolling primitives evolved from the prototype.
+/// Fixes all prototype faults:
+/// 1. Fractional scroll accumulator (`ScrollState`) so slow trackpad deltas accumulate.
+/// 2. Display-width / measured-x column mapping so CJK and emoji click at the exact codepoint.
+/// 3. Drag-past-edge auto-scroll helper (`drag_scroll_step`).
+/// 4. Undo and redo stacks plus selection helpers.
+namespace vein_core
+
+@derive(Copy, Eq)
+pub struct Row {
+    pub start: u64,
+    pub end: u64,
+    pub hard: bool,
+}
+
+@derive(Eq)
+pub struct BufSnap {
+    pub text: str,
+    pub caret: u64,
+}
+
+/// Accumulates sub-row trackpad deltas so slow scrolling never stalls.
+@derive(Copy)
+pub struct ScrollState {
+    pub top: u64 = 0,
+    pub frac: f32 = 0.0,
+    pub x: f32 = 0.0,
+}
+
+pub fn ScrollState.apply_delta(mut sc: ScrollState, dy_rows: f32, dx: f32, total_rows: u64, visible_rows: u64, max_x: f32) {
+    let max_top: u64 = if total_rows > visible_rows { total_rows - visible_rows } else { 0 }
+    let pos = sc.top.to_f32() + sc.frac + dy_rows
+    let clamped = std.num.clamp(pos, 0.0, max_top.to_f32())
+    sc.top = clamped.to_u64()
+    sc.frac = clamped - sc.top.to_f32()
+    if sc.top >= max_top { sc.frac = 0.0 }
+    sc.x = std.num.clamp(sc.x + dx, 0.0, std.num.max(max_x, 0.0))
+}
+
+/// Returns rows per tick when dragging outside `[0, pane_height]`.
+pub fn drag_scroll_step(y: f32, pane_height: f32, row_h: f32) -> f32 {
+    if row_h <= 0.0 { return 0.0 }
+    if y < 0.0 {
+        let dist = -y
+        return -std.num.clamp(dist / row_h, 0.5, 6.0)
+    }
+    if y > pane_height {
+        let dist = y - pane_height
+        return std.num.clamp(dist / row_h, 0.5, 6.0)
+    }
+    0.0
+}
+
+@derive(Eq)
+pub struct Buffer {
+    pub text: str = "",
+    pub anchor: u64 = 0,
+    pub caret: u64 = 0,
+    pub wrap: u64 = 0,
+    pub undo: Vec<BufSnap> = [],
+    pub redo: Vec<BufSnap> = [],
+}
+
+priv fn is_cont(b: u8) -> bool { b >= 0x80u8 && b < 0xC0u8 }
+
+pub fn next_char(t: str, at: u64) -> u64 {
+    if at >= t.len() { return t.len() }
+    let i = at + 1
+    while i < t.len() && is_cont(t.byte(i)) { i += 1 }
+    i
+}
+
+pub fn prev_char(t: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && is_cont(t.byte(i)) { i -= 1 }
+    i
+}
+
+/// Decodes one UTF-8 scalar value starting at byte offset `at`.
+pub fn decode_codepoint(t: str, at: u64) -> u32 {
+    if at >= t.len() { return 0 }
+    let b0 = t.byte(at).to_u32()
+    if b0 < 0x80u32 { return b0 }
+    if b0 >= 0xC0u32 && b0 < 0xE0u32 && at + 1 < t.len() {
+        let b1 = (t.byte(at + 1) & 0x3Fu8).to_u32()
+        return ((b0 & 0x1Fu32) << 6) | b1
+    }
+    if b0 >= 0xE0u32 && b0 < 0xF0u32 && at + 2 < t.len() {
+        let b1 = (t.byte(at + 1) & 0x3Fu8).to_u32()
+        let b2 = (t.byte(at + 2) & 0x3Fu8).to_u32()
+        return ((b0 & 0x0Fu32) << 12) | (b1 << 6) | b2
+    }
+    if b0 >= 0xF0u32 && at + 3 < t.len() {
+        let b1 = (t.byte(at + 1) & 0x3Fu8).to_u32()
+        let b2 = (t.byte(at + 2) & 0x3Fu8).to_u32()
+        let b3 = (t.byte(at + 3) & 0x3Fu8).to_u32()
+        return ((b0 & 0x07u32) << 18) | (b1 << 12) | (b2 << 6) | b3
+    }
+    0xFFFDu32
+}
+
+/// Display cell width for a Unicode codepoint: 0 for combining marks, 2 for CJK/emoji, 1 otherwise.
+pub fn char_display_width(cp: u32) -> u64 {
+    // Combining marks and variation selectors / zero-width joiner.
+    if cp == 0x200Du32 || (cp >= 0x0300u32 && cp <= 0x036Fu32) || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) {
+        return 0
+    }
+    // East Asian Wide, Fullwidth, Hangul, CJK Unified, and common emoji blocks.
+    if (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE10u32 && cp <= 0xFE6Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32) {
+        return 2
+    }
+    1
+}
+
+/// Visual column count (in monospace cells) of `t[start..end]`.
+pub fn display_width_range(t: str, start: u64, end: u64) -> u64 {
+    let i = start
+    let cols: u64 = 0
+    while i < end && i < t.len() {
+        cols += char_display_width(decode_codepoint(t, i))
+        i = next_char(t, i)
+    }
+    cols
+}
+
+/// Maps a pixel x offset (relative to row left) to the nearest character byte offset,
+/// honoring CJK/emoji widths so clicks land at the right character.
+pub fn byte_at_x(t: str, start: u64, end: u64, target_x: f32, cell_adv: f32) -> u64 {
+    if target_x <= 0.0 || cell_adv <= 0.0 { return start }
+    let i = start
+    let x: f32 = 0.0
+    while i < end && i < t.len() {
+        let nxt = next_char(t, i)
+        let w = char_display_width(decode_codepoint(t, i)).to_f32() * cell_adv
+        if target_x < x + w * 0.5 {
+            return i
+        }
+        x += w
+        i = nxt
+    }
+    end
+}
+
+pub fn Buffer.rows(b: Buffer) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let cols: u64 = 0
+    let space: u64 = 0
+    while i < b.text.len() {
+        let c = b.text.byte(i)
+        if c == '\n' {
+            out.push(Row { start, end: i, hard: true })
+            i += 1
+            start = i
+            cols = 0
+            space = 0
+            continue
+        }
+        let cw = char_display_width(decode_codepoint(b.text, i))
+        if b.wrap > 0 && cols + cw > b.wrap && i > start {
+            let cut = if space > start { space } else { i }
+            out.push(Row { start, end: cut, hard: false })
+            start = cut
+            i = cut
+            cols = 0
+            space = 0
+            continue
+        }
+        i = next_char(b.text, i)
+        cols += cw
+        if c == ' ' { space = i }
+    }
+    out.push(Row { start, end: b.text.len(), hard: true })
+    out
+}
+
+/// Byte offset for a visual display column in a row (handles wide characters).
+pub fn Buffer.at_display_col(b: Buffer, rows: Vec<Row>, row: u64, target_col: u64) -> u64 {
+    let r = rows[std.num.min(row, rows.len() - 1)]
+    let i = r.start
+    let cols: u64 = 0
+    while cols < target_col && i < r.end {
+        let cw = char_display_width(decode_codepoint(b.text, i))
+        if cols + cw > target_col && i > r.start { break }
+        cols += cw
+        i = next_char(b.text, i)
+    }
+    if !r.hard && i == r.end && i > r.start { prev_char(b.text, i) } else { i }
+}
+
+/// Byte offset from a pixel coordinate using monospace cell advance.
+pub fn Buffer.at_pixel(b: Buffer, rows: Vec<Row>, row: u64, rel_x: f32, cell_adv: f32) -> u64 {
+    let r = rows[std.num.min(row, rows.len() - 1)]
+    let at = byte_at_x(b.text, r.start, r.end, rel_x, cell_adv)
+    if !r.hard && at == r.end && at > r.start { prev_char(b.text, at) } else { at }
+}
+
+/// `(row_index, visual_col)` for byte offset `at`.
+pub fn Buffer.place(b: Buffer, rows: Vec<Row>, at: u64) -> (u64, u64) {
+    let k: u64 = 0
+    while k + 1 < rows.len() && rows[k + 1].start <= at { k += 1 }
+    let col = display_width_range(b.text, rows[k].start, at)
+    (k, col)
+}
+
+pub fn Buffer.span(b: Buffer) -> (u64, u64) {
+    if b.anchor < b.caret { (b.anchor, b.caret) } else { (b.caret, b.anchor) }
+}
+
+pub fn Buffer.selected(b: Buffer) -> str {
+    let (lo, hi) = b.span()
+    b.text[lo..hi].clone()
+}
+
+pub fn Buffer.move_to(mut b: Buffer, at: u64, extend: bool) {
+    b.caret = std.num.min(at, b.text.len())
+    if !extend { b.anchor = b.caret }
+}
+
+pub fn Buffer.replace(mut b: Buffer, with: str) {
+    let (lo, hi) = b.span()
+    if lo == hi && with.is_empty() { return }
+    b.undo.push(BufSnap { text: b.text.clone(), caret: b.caret })
+    b.redo = []
+    let out = b.text[0..lo].clone()
+    out.push(with)
+    let at = out.len()
+    out.push(b.text[hi..b.text.len()])
+    b.text = move out
+    b.move_to(at, false)
+}
+
+pub fn Buffer.erase(mut b: Buffer, back: bool) {
+    if b.anchor == b.caret {
+        b.anchor = if back { prev_char(b.text, b.caret) } else { next_char(b.text, b.caret) }
+    }
+    b.replace("")
+}
+
+pub fn Buffer.undo_last(mut b: Buffer) {
+    let s = b.undo.pop() catch { std.NotFound => return }
+    b.redo.push(BufSnap { text: b.text.clone(), caret: b.caret })
+    b.caret = s.caret
+    b.anchor = s.caret
+    b.text = s.text.clone()
+}
+
+pub fn Buffer.redo_last(mut b: Buffer) {
+    let s = b.redo.pop() catch { std.NotFound => return }
+    b.undo.push(BufSnap { text: b.text.clone(), caret: b.caret })
+    b.caret = s.caret
+    b.anchor = s.caret
+    b.text = s.text.clone()
+}
+
+pub fn Buffer.set_text(mut b: Buffer, t: str) {
+    b.text = t.clone()
+    b.anchor = 0
+    b.caret = 0
+    b.undo = []
+    b.redo = []
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80u8
+}
+
+/// Double-click selects a word, triple-click selects the entire line.
+pub fn Buffer.pick(mut b: Buffer, at: u64, clicks: u32) {
+    let lo = std.num.min(at, b.text.len())
+    let hi = lo
+    if clicks >= 3 {
+        while lo > 0 && b.text.byte(lo - 1) != '\n' { lo -= 1 }
+        while hi < b.text.len() && b.text.byte(hi) != '\n' { hi += 1 }
+    } else {
+        while lo > 0 && is_word_byte(b.text.byte(lo - 1)) { lo -= 1 }
+        while hi < b.text.len() && is_word_byte(b.text.byte(hi)) { hi += 1 }
+    }
+    b.anchor = lo
+    b.caret = hi
+}
+
+/// Navigation keys (direction: 0=left, 1=right, 2=up, 3=down, 4=home, 5=end).
+pub fn Buffer.nav(mut b: Buffer, dir: u8, shift: bool, line_mod: bool) {
+    let rows = b.rows()
+    let (row, col) = b.place(rows, b.caret)
+    let (lo, hi) = b.span()
+    match dir {
+        0 => {
+            let to = if lo != hi && !shift { lo } else if line_mod { rows[row].start } else { prev_char(b.text, b.caret) }
+            b.move_to(to, shift)
+        }
+        1 => {
+            let to = if lo != hi && !shift { hi } else if line_mod { rows[row].end } else { next_char(b.text, b.caret) }
+            b.move_to(to, shift)
+        }
+        2 => { let to = if row == 0 { 0 } else { b.at_display_col(rows, row - 1, col) }; b.move_to(to, shift) }
+        3 => { let to = if row + 1 == rows.len() { b.text.len() } else { b.at_display_col(rows, row + 1, col) }; b.move_to(to, shift) }
+        4 => b.move_to(rows[row].start, shift)
+        5 => b.move_to(rows[row].end, shift)
+        _ => {}
+    }
+}

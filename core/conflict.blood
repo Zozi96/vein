@@ -1,0 +1,147 @@
+/// Three-pane conflict parser and resolver (Ours / Theirs / Result).
+namespace vein_core
+
+/// Parses Git conflict markers (`<<<<<<<`, optional `|||||||`, `=======`, `>>>>>>>`) from file text.
+pub fn parse_conflict_markers(path: str, worktree_text: str, base_full: str, ours_full: str, theirs_full: str) -> ConflictFile {
+    let lines = worktree_text.split("\n")
+    let prefix_segments: Vec<str> = []
+    let hunks: Vec<ConflictHunk> = []
+    let buf = ""
+    let mode: u8 = 0 // 0=normal, 1=ours, 2=base, 3=theirs
+    let cur_start: u64 = 0
+    let cur_base = ""
+    let cur_ours = ""
+    let cur_theirs = ""
+    let next_id: u64 = 0
+
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        let is_last = i + 1 == lines.len()
+        let line_with_nl = if is_last { ln.clone() } else { "$ln\n" }
+        if mode == 0 {
+            if ln.starts_with("<<<<<<<") {
+                prefix_segments.push(move buf)
+                buf = ""
+                cur_start = i + 1
+                cur_base = ""
+                cur_ours = ""
+                cur_theirs = ""
+                mode = 1
+            } else {
+                buf.push(line_with_nl)
+            }
+        } else if mode == 1 {
+            if ln.starts_with("|||||||") {
+                mode = 2
+            } else if ln.starts_with("=======") {
+                mode = 3
+            } else {
+                cur_ours.push(line_with_nl)
+            }
+        } else if mode == 2 {
+            if ln.starts_with("=======") {
+                mode = 3
+            } else {
+                cur_base.push(line_with_nl)
+            }
+        } else {
+            if ln.starts_with(">>>>>>>") {
+                hunks.push(ConflictHunk {
+                    id: next_id,
+                    start_line: cur_start,
+                    base_text: move cur_base,
+                    ours_text: move cur_ours,
+                    theirs_text: move cur_theirs,
+                })
+                next_id += 1
+                cur_base = ""
+                cur_ours = ""
+                cur_theirs = ""
+                mode = 0
+            } else {
+                cur_theirs.push(line_with_nl)
+            }
+        }
+    }
+
+    ConflictFile {
+        path: path.clone(),
+        base_full: base_full.clone(),
+        ours_full: ours_full.clone(),
+        theirs_full: theirs_full.clone(),
+        prefix_segments,
+        hunks,
+        suffix_text: buf,
+    }
+}
+
+/// Loads a conflicted file from the working tree plus index stages `:1:` (base), `:2:` (ours), `:3:` (theirs).
+pub fn load_conflict(repo: str, path: str) -> ConflictFile needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    let full_path = std.path.join(repo, path)
+    let wt = std.sys.Fs.read_text(full_path) catch {
+        std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: "$ep: $kind" }
+        std.Malformed { .. } => fail .IoFailed { detail: "malformed UTF-8 in $path" }
+    }
+    let base_out = (try run_git(repo, ["show", ":1:$path"])).ok()
+    let ours_out = (try run_git(repo, ["show", ":2:$path"])).ok()
+    let theirs_out = (try run_git(repo, ["show", ":3:$path"])).ok()
+    let base_s = if base_out is .Some(o) { o.stdout.clone() } else { "" }
+    let ours_s = if ours_out is .Some(o) { o.stdout.clone() } else { "" }
+    let theirs_s = if theirs_out is .Some(o) { o.stdout.clone() } else { "" }
+    parse_conflict_markers(path, wt, base_s, ours_s, theirs_s)
+}
+
+pub fn resolve_hunk(mut cf: ConflictFile, hunk_id: u64, choice: ConflictChoice, custom: str) {
+    for i in 0..cf.hunks.len() {
+        if cf.hunks[i].id == hunk_id {
+            cf.hunks[i].choice = choice
+            cf.hunks[i].custom_text = custom.clone()
+            return
+        }
+    }
+}
+
+pub fn conflict_all_resolved(cf: ConflictFile) -> bool {
+    for h in cf.hunks {
+        if h.choice == .Unresolved { return false }
+    }
+    true
+}
+
+/// Renders the Result pane text from the current hunk selections.
+pub fn render_resolved(cf: ConflictFile) -> str {
+    let out = ""
+    for i in 0..cf.hunks.len() {
+        if i < cf.prefix_segments.len() {
+            out.push(cf.prefix_segments[i])
+        }
+        let h = cf.hunks[i]
+        match h.choice {
+            .Ours => out.push(h.ours_text)
+            .Theirs => out.push(h.theirs_text)
+            .BothOursFirst => { out.push(h.ours_text); out.push(h.theirs_text) }
+            .BothTheirsFirst => { out.push(h.theirs_text); out.push(h.ours_text) }
+            .Custom => out.push(h.custom_text)
+            .Unresolved => {
+                out.push("<<<<<<< OURS\n")
+                out.push(h.ours_text)
+                out.push("=======\n")
+                out.push(h.theirs_text)
+                out.push(">>>>>>> THEIRS\n")
+            }
+        }
+    }
+    out.push(cf.suffix_text)
+    out
+}
+
+/// Writes the resolved Result text to disk and stages the file to mark the conflict resolved.
+pub fn save_and_mark_resolved(repo: str, cf: ConflictFile) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    if !conflict_all_resolved(cf) {
+        fail .Conflict { detail: "unresolved conflict hunks remain in ${cf.path}" }
+    }
+    let content = render_resolved(cf)
+    let full = std.path.join(repo, cf.path)
+    std.sys.Fs.write_atomic(full, content) catch { e => fail .IoFailed { detail: "${e.path}: ${e.kind}" } }
+    stage_file(repo, cf.path)?
+}

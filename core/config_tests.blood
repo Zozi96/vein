@@ -1,0 +1,44 @@
+namespace vein_core
+
+test "config round-trips tabs, recent repos, locale, and settings" {
+    let cfg = AppConfig {
+        locale: .Es,
+        diff_mode: .SideBySide,
+        bg_fetch_enabled: false,
+        bg_fetch_interval_secs: 300,
+        tabs: [
+            RepoTab { path: "/tmp/repo-a", title: "repo-a", kind: .Repo },
+            RepoTab { path: "/tmp/wt-b", title: "wt-b", kind: .Worktree },
+        ],
+        active_tab: 1,
+        recent_repos: ["/tmp/repo-a"],
+    }
+    record_recent_repo(mut cfg, "/tmp/repo-b")
+    record_recent_repo(mut cfg, "/tmp/repo-a")
+    assert cfg.recent_repos.len() == 2
+    assert cfg.recent_repos[0] == "/tmp/repo-a"
+
+    let encoded = encode_config(cfg)
+    let decoded = decode_config(encoded)?
+    assert decoded.locale == .Es
+    assert decoded.diff_mode == .SideBySide
+    assert !decoded.bg_fetch_enabled
+    assert decoded.bg_fetch_interval_secs == 300
+    assert decoded.tabs.len() == 2
+    assert decoded.tabs[1].kind == .Worktree
+    assert decoded.active_tab == 1
+    assert decoded.recent_repos[0] == "/tmp/repo-a"
+}
+
+test "config save and load persist to disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("vein-cfg")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let p = tmp.join("nested/config.json")?
+        let cfg = AppConfig { locale: .En, active_tab: 0, tabs: [RepoTab { path: "/x", title: "x", kind: .Submodule }] }
+        save_config(p, cfg)?
+        let loaded = load_config(p)
+        assert loaded.tabs.len() == 1
+        assert loaded.tabs[0].kind == .Submodule
+    }
+}

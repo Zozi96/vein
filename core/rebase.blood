@@ -1,0 +1,136 @@
+/// Interactive rebase engine supporting reorderable `pick`, `reword`, `squash`, `fixup`, and `drop`.
+namespace vein_core
+
+pub fn rebase_action_word(a: RebaseAction) -> str {
+    match a {
+        .Pick => "pick"
+        .Reword => "reword"
+        .Squash => "squash"
+        .Fixup => "fixup"
+        .Drop => "drop"
+    }
+}
+
+pub fn next_rebase_action(a: RebaseAction) -> RebaseAction {
+    match a {
+        .Pick => .Reword
+        .Reword => .Squash
+        .Squash => .Fixup
+        .Fixup => .Drop
+        .Drop => .Pick
+    }
+}
+
+/// Lists commits in `<onto>..HEAD` oldest-first for interactive rebase.
+pub fn list_rebase_items(repo: str, onto: str) -> Vec<RebaseItem> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let range = "$onto..HEAD"
+    let out = run_git(repo, ["log", "--reverse", "--format=%H%x1f%h%x1f%s", range])?
+    let items: Vec<RebaseItem> = []
+    for line in out.stdout.split("\n") {
+        if line.trim().is_empty() { continue }
+        let parts = split_on_byte(line, 0x1Fu8)
+        if parts.len() >= 3 {
+            items.push(RebaseItem {
+                oid: parts[0].trim().clone(),
+                short_oid: parts[1].trim().clone(),
+                subject: parts[2].clone(),
+                new_message: parts[2].clone(),
+                action: .Pick,
+            })
+        }
+    }
+    items
+}
+
+/// Moves a rebase item from `from_idx` to `to_idx`.
+pub fn move_rebase_item(mut items: Vec<RebaseItem>, from_idx: u64, to_idx: u64) {
+    if from_idx >= items.len() || to_idx >= items.len() || from_idx == to_idx { return }
+    let item = items[from_idx].clone()
+    if from_idx < to_idx {
+        let i = from_idx
+        while i < to_idx {
+            items[i] = items[i + 1].clone()
+            i += 1
+        }
+    } else {
+        let i = from_idx
+        while i > to_idx {
+            items[i] = items[i - 1].clone()
+            i -= 1
+        }
+    }
+    items[to_idx] = move item
+}
+
+/// Formats the todo script consumed by `git rebase -i`.
+pub fn format_rebase_todo(items: [RebaseItem]) -> str {
+    let out = ""
+    for item in items {
+        let word = rebase_action_word(item.action)
+        out.push("$word ${item.oid} ${item.subject}\n")
+    }
+    out
+}
+
+/// Executes an interactive rebase non-interactively via ephemeral editor scripts.
+pub fn run_interactive_rebase(repo: str, onto: str, items: [RebaseItem]) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    if items.is_empty() { return }
+    let todo = format_rebase_todo(items)
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let ts = std.perf.now_ns()
+    let todo_path = std.path.join(base, "vein-rebase-todo-$ts.txt")
+    std.sys.Fs.write_atomic(todo_path, todo) catch { e => fail .IoFailed { detail: "${e.path}: ${e.kind}" } }
+    defer { let _ = try std.sys.Fs.remove(todo_path) }
+
+    // Write sequence editor script that overwrites git's todo file with our formatted plan.
+    let seq_body = "#!/bin/sh\ncp \"$todo_path\" \"$$1\"\n"
+    let seq_script = write_executable_temp("vein-seq-ed", seq_body)?
+    defer { let _ = try std.sys.Fs.remove(seq_script) }
+
+    // Write message editor script for `reword` steps using the ordered list of new messages.
+    let reword_msgs: Vec<str> = []
+    for item in items {
+        if item.action == .Reword {
+            let msg = if item.new_message.trim().is_empty() { item.subject.clone() } else { item.new_message.clone() }
+            reword_msgs.push(move msg)
+        }
+    }
+    let msg_files: Vec<str> = []
+    let counter_path = std.path.join(base, "vein-reword-idx-$ts.txt")
+    let ed_script = ""
+    if !reword_msgs.is_empty() {
+        std.sys.Fs.write_atomic(counter_path, "0") catch { e => fail .IoFailed { detail: "${e.path}: ${e.kind}" } }
+        for i in 0..reword_msgs.len() {
+            let mf = std.path.join(base, "vein-reword-$ts-$i.txt")
+            std.sys.Fs.write_atomic(mf, "${reword_msgs[i]}\n") catch { e => fail .IoFailed { detail: "${e.path}: ${e.kind}" } }
+            msg_files.push(move mf)
+        }
+        let ed_body = "#!/bin/sh\ni=$$(cat \"$counter_path\")\ncp \"${base}/vein-reword-$ts-$$i.txt\" \"$$1\"\necho $$((i + 1)) > \"$counter_path\"\n"
+        ed_script = write_executable_temp("vein-msg-ed", ed_body)?
+    }
+    defer {
+        if !ed_script.is_empty() { let _ = try std.sys.Fs.remove(ed_script) }
+        if !reword_msgs.is_empty() { let _ = try std.sys.Fs.remove(counter_path) }
+        for k in 0..msg_files.len() { let _ = try std.sys.Fs.remove(msg_files[k]) }
+    }
+
+    let env_overrides: Vec<(str, str)> = [("GIT_SEQUENCE_EDITOR", seq_script.clone())]
+    if !ed_script.is_empty() {
+        env_overrides.push(("GIT_EDITOR", ed_script.clone()))
+    } else {
+        env_overrides.push(("GIT_EDITOR", "true"))
+    }
+    let _ = run_git_env(repo, ["rebase", "-i", onto.clone()], env_overrides)?
+}
+
+pub fn rebase_continue(repo: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git_env(repo, ["rebase", "--continue"], [("GIT_EDITOR", "true")])?
+}
+
+pub fn rebase_abort(repo: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["rebase", "--abort"])?
+}
+
+pub fn rebase_skip(repo: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["rebase", "--skip"])?
+}

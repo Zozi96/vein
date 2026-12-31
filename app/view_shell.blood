@@ -1,0 +1,149 @@
+/// Top-level Vein shell: tab bar (repo/submodule/worktree), toolbar, welcome screen,
+/// 4-pane workspace (Branches left, Graph center-top, Diff center-bottom, Details/Pending Changes right),
+/// status banner, and modal overlay host.
+namespace vein
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), color: .Some(rgb(COLOR_TEXT)), font: font_sans(12.0) })
+    let loc = s.locale
+
+    v.col("vein_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Global Command Palette shortcut (Cmd/Ctrl+K).
+        v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenModal { modal: .CommandPalette })
+        v.key(.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .OpenModal { modal: .CommandPalette })
+        v.key(.Escape, ui.Mods {}, .CloseModal)
+
+        draw_tab_bar(s, mut v)
+
+        if !s.error_notice.is_empty() {
+            let err_st = v.style(ui.Style { bg: .Some(rgb(0x471A10u32)), pad: ui.Insets.xy(12.0, 6.0), border_w: 1.0, border: .Some(rgb(COLOR_REMOVED)) })
+            v.row("err_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: err_st }) { mut v =>
+                let txt_st = v.style(ui.Style { color: .Some(rgb(COLOR_REMOVED)), font: font_sans(12.0) })
+                v.text("err_msg", s.error_notice, txt_st)
+            }
+        } else if !s.notice.is_empty() {
+            let ok_st = v.style(ui.Style { bg: .Some(rgb(0x10332Du32)), pad: ui.Insets.xy(12.0, 6.0), border_w: 1.0, border: .Some(rgb(COLOR_ADDED)) })
+            v.row("ok_banner", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: ok_st }) { mut v =>
+                let txt_st = v.style(ui.Style { color: .Some(rgb(COLOR_ADDED)), font: font_sans(12.0) })
+                v.text("ok_msg", s.notice, txt_st)
+                if !s.tabs.is_empty() && s.tabs[s.active_tab].undo.can_undo() {
+                    let b_st = v.style(btn_secondary_style())
+                    v.button_styled("banner_undo", vein_core.tr(loc, .BtnUndo), b_st, .UndoLast)
+                }
+            }
+        }
+
+        if s.tabs.is_empty() {
+            draw_welcome(s, mut v)
+        } else {
+            draw_toolbar(s, mut v)
+            let tab = s.tabs[s.active_tab]
+            v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
+                draw_sidebar(s, tab, mut v)
+                v.col("center_col", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
+                    draw_graph_pane(s, tab, mut v)
+                    draw_diff_pane(s, tab, mut v)
+                }
+                draw_right_pane(s, tab, mut v)
+            }
+        }
+
+        draw_modal_overlay(s, mut v)
+    }
+}
+
+priv fn draw_tab_bar(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let bar_st = v.style(ui.Style { bg: .Some(rgb(COLOR_SURFACE)), pad: ui.Insets.xy(10.0, 6.0), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)) })
+    let tab_active = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), border_w: 1.0, border: .Some(rgb(COLOR_CRIMSON)), color: .Some(rgb(COLOR_TEXT)), radius: 5.0, pad: ui.Insets.xy(10.0, 4.0), font: font_sans(12.0) })
+    let tab_idle = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)), color: .Some(rgb(COLOR_MUTED)), radius: 5.0, pad: ui.Insets.xy(10.0, 4.0), font: font_sans(12.0) })
+    let sec_btn = v.style(btn_secondary_style())
+    let badge_st = v.style(ui.Style { bg: .Some(rgb(0x3B1D24u32)), color: .Some(rgb(COLOR_CURRENT_LANE)), radius: 4.0, pad: ui.Insets.xy(6.0, 2.0), font: font_sans(10.0) })
+
+    v.row("tab_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+        draw_vein_logo(mut v, 22.0)
+        let title_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(13.0) })
+        v.text("brand_name", "Vein", title_st)
+        if platform_is_linux_beta() {
+            v.text("beta_badge", vein_core.tr(loc, .LinuxBetaBadge), badge_st)
+        }
+        for i in 0..s.tabs.len() {
+            let t = s.tabs[i]
+            let prefix = match t.tab.kind {
+                .Submodule => "[sub] "
+                .Worktree => "[wt] "
+                .Repo => ""
+            }
+            let st = if i == s.active_tab { tab_active } else { tab_idle }
+            v.row_ix(i, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                v.button_styled("sel", "$prefix${t.tab.title}", st, .SelectTab { idx: i })
+                v.button_styled("cls", "×", tab_idle, .CloseTab { idx: i })
+            }
+        }
+        v.button_styled("tab_open", "+ ${vein_core.tr(loc, .TabNew)}", sec_btn, .OpenModal { modal: .OpenPath })
+    }
+}
+
+priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let bar_st = v.style(ui.Style { bg: .Some(rgb(COLOR_SURFACE)), pad: ui.Insets.xy(10.0, 6.0), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)) })
+    let sec_btn = v.style(btn_secondary_style())
+    let pri_btn = v.style(btn_primary_style())
+    let dim_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(11.0) })
+
+    v.row("toolbar", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: bar_st }) { mut v =>
+        v.button_styled("tb_fetch", vein_core.tr(loc, .BtnFetch), sec_btn, .FetchNow)
+        v.button_styled("tb_pull", vein_core.tr(loc, .BtnPull), sec_btn, .PullRequest)
+        v.button_styled("tb_push", vein_core.tr(loc, .BtnPush), pri_btn, .PushNow)
+        v.button_styled("tb_fpush", vein_core.tr(loc, .BtnForcePush), sec_btn, .RequestForcePush)
+        v.button_styled("tb_branch", vein_core.tr(loc, .BtnBranch), sec_btn, .OpenModal { modal: .CreateBranch })
+        v.button_styled("tb_stash", vein_core.tr(loc, .BtnStash), sec_btn, .StashPush)
+        v.button_styled("tb_undo", vein_core.tr(loc, .BtnUndo), sec_btn, .UndoLast)
+        v.button_styled("tb_rebase", vein_core.tr(loc, .BtnRebase), sec_btn, .RunCommand { id: .InteractiveRebase })
+        v.button_styled("tb_term", vein_core.tr(loc, .BtnOpenTerminal), sec_btn, .OpenInTerminal)
+        v.button_styled("tb_gh", vein_core.tr(loc, .BtnGitHub), sec_btn, .OpenGitHub { show_issues: false })
+        v.button_styled("tb_pal", "${vein_core.tr(loc, .BtnPalette)} (K)", sec_btn, .OpenModal { modal: .CommandPalette })
+        v.button_styled("tb_set", vein_core.tr(loc, .BtnSettings), sec_btn, .OpenModal { modal: .Settings })
+        let bg_txt = if s.config.bg_fetch_enabled { vein_core.tr(loc, .BgFetchEnabled) } else { vein_core.tr(loc, .BgFetchDisabled) }
+        v.text("tb_bg", bg_txt, dim_st)
+    }
+}
+
+priv fn draw_welcome(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let card_st = v.style(card_style(COLOR_SURFACE, COLOR_BORDER))
+    let pri_btn = v.style(btn_primary_style())
+    let sec_btn = v.style(btn_secondary_style())
+    let h1_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(22.0) })
+    let sub_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(13.0) })
+    let sec_title = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(12.0) })
+
+    v.col("welcome_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0, pad: ui.Insets.all(32.0) }) { mut v =>
+        v.col("welcome_card", ui.Box { w: .Fixed { pt: 520.0 }, gap: 14.0, pad: ui.Insets.all(24.0), style: card_st }) { mut v =>
+            v.row("welcome_hdr", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                draw_vein_logo(mut v, 40.0)
+                v.col("welcome_titles", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("w_title", vein_core.tr(loc, .WelcomeTitle), h1_st)
+                    v.text("w_sub", vein_core.tr(loc, .WelcomeSubtitle), sub_st)
+                }
+            }
+            v.field("open_path_input", vein_core.tr(loc, .PathPlaceholder), s.input_path, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputPath { text: move t } }
+            v.row("welcome_actions", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("w_open", vein_core.tr(loc, .OpenRepo), pri_btn, .OpenPathSubmit)
+                if std.os.target() is .MacOs {
+                    v.button_styled("w_pick", vein_core.tr(loc, .OpenFolderPicker), sec_btn, .OpenFolderPicker)
+                }
+                v.button_styled("w_clone", vein_core.tr(loc, .CloneRepo), sec_btn, .OpenModal { modal: .CloneRepo })
+            }
+            v.text("w_recent_hdr", vein_core.tr(loc, .RecentRepos), sec_title)
+            if s.config.recent_repos.is_empty() {
+                v.text("w_no_recent", vein_core.tr(loc, .NoRecentRepos), sub_st)
+            } else {
+                for i in 0..s.config.recent_repos.len() {
+                    let rp = s.config.recent_repos[i]
+                    v.button_styled("recent_$i", rp, sec_btn, .OpenRecent { path: rp.clone() })
+                }
+            }
+        }
+    }
+}

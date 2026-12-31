@@ -1,0 +1,228 @@
+/// System `git` execution layer (ADR-0002).
+/// Runs the user's installed `git` with `GIT_TERMINAL_PROMPT=0` so background commands never hang.
+/// Supports ephemeral `0700` `GIT_ASKPASS` scripts for one-time secrets without storing credentials.
+namespace vein_core
+
+pub const MIN_GIT_MAJOR: u64 = 2
+pub const MIN_GIT_MINOR: u64 = 43
+pub const MIN_GIT_VERSION_STR: str = "2.43"
+
+priv fn parse_u64_lead(s: str) -> u64 {
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            val = val * 10 + (c - '0').to_u64()
+        } else {
+            break
+        }
+    }
+    val
+}
+
+/// Parses `git --version` output (e.g. `git version 2.56.1`) into `(major, minor, patch, raw_ver)`.
+pub fn parse_git_version(raw: str) -> Option<(u64, u64, u64, str)> {
+    let t = raw.trim()
+    let prefix = "git version "
+    let body = if t.starts_with(prefix) { t[prefix.len()..t.len()].clone() } else { t.clone() }
+    let end: u64 = 0
+    while end < body.len() && body.byte(end) != ' ' && body.byte(end) != '\n' && body.byte(end) != '\r' {
+        end += 1
+    }
+    if end == 0 { return .None }
+    let ver = body[0..end].clone()
+    let parts = ver.split(".")
+    if parts.len() < 2 { return .None }
+    let major = parse_u64_lead(parts[0])
+    let minor = parse_u64_lead(parts[1])
+    let patch: u64 = if parts.len() >= 3 { parse_u64_lead(parts[2]) } else { 0 }
+    if major == 0 && minor == 0 { return .None }
+    .Some((major, minor, patch, ver))
+}
+
+pub fn git_version_supported(major: u64, minor: u64) -> bool {
+    if major > MIN_GIT_MAJOR { return true }
+    if major == MIN_GIT_MAJOR && minor >= MIN_GIT_MINOR { return true }
+    false
+}
+
+priv fn build_env_with_overrides(overrides: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let cur = std.sys.Env.vars()
+    let out: Vec<str> = []
+    for i in 0..cur.len() {
+        let (k, v) = cur[i]
+        let skip = false
+        for j in 0..overrides.len() {
+            let (ok, _) = overrides[j]
+            if k == ok { skip = true }
+        }
+        if !skip {
+            out.push("$k=$v")
+        }
+    }
+    for j in 0..overrides.len() {
+        let (ok, ov) = overrides[j]
+        out.push("$ok=$ov")
+    }
+    out
+}
+
+priv fn write_executable_temp(prefix: str, body: str) -> str needs { std.sys.Env, std.sys.Fs } fails { VeinError } {
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let ts = std.perf.now_ns()
+    let path = std.path.join(base, "$prefix-$ts.sh")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 448u32) catch { e =>
+        fail .IoFailed { detail: "create temp script ${e.path}: ${e.kind}" }
+    }
+    let write_res = try std.sys.Fs.write_all(fd, body)
+    let close_res = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(path)
+            fail .IoFailed { detail: "write temp script ${e.path}: ${e.kind}" }
+        }
+        .Ok(_) => match close_res {
+            .Ok(_) => path
+            .Err(e) => {
+                let _ = try std.sys.Fs.remove(path)
+                fail .IoFailed { detail: "close temp script ${e.path}: ${e.kind}" }
+            }
+        }
+    }
+}
+
+priv fn is_auth_stderr(err: str) -> bool {
+    let low = ""
+    for i in 0..err.len() {
+        let c = err.byte(i)
+        if c >= 'A' && c <= 'Z' { low.push_byte(c + 32) } else { low.push_byte(c) }
+    }
+    low.contains("authentication failed")
+        || low.contains("could not read username")
+        || low.contains("could not read password")
+        || low.contains("terminal prompts disabled")
+        || low.contains("permission denied (publickey")
+        || low.contains("passphrase")
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1
+    }
+}
+
+/// Runs `git` with `-C repo` (when non-empty) and optional env overrides.
+pub fn run_git_env(repo: str, args: [str], extra_env: [(str, str)]) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let full_args: Vec<str> = []
+    if !repo.is_empty() {
+        full_args.push("-C")
+        full_args.push(repo.clone())
+    }
+    for a in args {
+        full_args.push(a.clone())
+    }
+    let merged: Vec<(str, str)> = [("GIT_TERMINAL_PROMPT", "0")]
+    for pair in extra_env {
+        let (k, v) = pair
+        merged.push((k.clone(), v.clone()))
+    }
+    let env_list = build_env_with_overrides(merged)
+    let cmd = std.sys.Command {
+        program: "git",
+        args: move full_args,
+        cwd: "",
+        env: .Some(move env_list),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60_000_000_000,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e =>
+        if e.kind is .NotFound { fail .GitNotFound } else { fail .IoFailed { detail: "git exec: ${e.kind}" } }
+    }
+    let code = exit_code_of(out.status)
+    if code != 0 {
+        let err_trim = out.stderr.trim().clone()
+        if is_auth_stderr(err_trim) {
+            fail .AuthRequired { prompt: err_trim }
+        }
+        let label = if args.len() > 0 { args[0].clone() } else { "" }
+        fail .GitFailed { command: label, code, stderr: err_trim }
+    }
+    out
+}
+
+/// Runs `git` with standard non-interactive env.
+pub fn run_git(repo: str, args: [str]) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    run_git_env(repo, args, [])?
+}
+
+/// Runs `git` with a one-time password/passphrase delivered via an ephemeral `0700` `GIT_ASKPASS` script.
+/// The secret is passed only in the child env and the script is deleted on return. Never stored.
+pub fn run_git_askpass(repo: str, args: [str], secret: Option<str>) -> std.sys.Output needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    match secret {
+        .None => run_git(repo, args)?
+        .Some(sec) => {
+            let script = "#!/bin/sh\nprintf '%s\\n' \"$$VEIN_ONCE_SECRET\"\n"
+            let path = write_executable_temp("vein-askpass", script)?
+            defer { let _ = try std.sys.Fs.remove(path) }
+            run_git_env(repo, args, [("GIT_ASKPASS", path.clone()), ("SSH_ASKPASS", path.clone()), ("VEIN_ONCE_SECRET", sec.clone()), ("GIT_ASKPASS_REQUIRE", "force")])?
+        }
+    }
+}
+
+/// Runs `git` sending `stdin_data` over a pipe (used for `git apply --cached` hunk/line patches).
+pub fn run_git_with_stdin(repo: str, args: [str], stdin_data: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let full_args: Vec<str> = []
+    if !repo.is_empty() {
+        full_args.push("-C")
+        full_args.push(repo.clone())
+    }
+    for a in args {
+        full_args.push(a.clone())
+    }
+    let env_list = build_env_with_overrides([("GIT_TERMINAL_PROMPT", "0")])
+    let cmd = std.sys.Command {
+        program: "git",
+        args: move full_args,
+        cwd: "",
+        env: .Some(move env_list),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60_000_000_000,
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    let child = std.sys.spawn_io(cmd, opts) catch { e =>
+        if e.kind is .NotFound { fail .GitNotFound } else { fail .IoFailed { detail: "git spawn_io: ${e.kind}" } }
+    }
+    let _ = try child.write_all(stdin_data)
+    child.close_stdin()
+    let out = child.close() catch { e =>
+        fail .IoFailed { detail: "git close pipe: ${e.kind}" }
+    }
+    let code = exit_code_of(out.status)
+    if code != 0 {
+        let label = if args.len() > 0 { args[0].clone() } else { "" }
+        fail .GitFailed { command: label, code, stderr: out.stderr.trim().clone() }
+    }
+    out
+}
+
+/// Returns the installed `git` version string, refusing versions older than 2.43.
+pub fn check_git_version() -> str needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_git("", ["--version"])?
+    if parse_git_version(out.stdout) is .Some((maj, min, _, ver)) {
+        if !git_version_supported(maj, min) {
+            fail .GitTooOld { found: ver, required: MIN_GIT_VERSION_STR }
+        }
+        return ver
+    }
+    fail .ParseFailed { detail: "Could not parse git --version: ${out.stdout.trim()}" }
+}
+
+/// Resolves the repository `.git` directory path.
+pub fn git_dir_of(repo: str) -> str needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_git(repo, ["rev-parse", "--absolute-git-dir"])?
+    out.stdout.trim().clone()
+}

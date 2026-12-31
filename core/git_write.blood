@@ -1,0 +1,258 @@
+/// Write system `git` operations: staging (file, hunk, line), commit/amend,
+/// Branches, tags, remotes, pull strategy, push (--force-with-lease), merge,
+/// stash, cherry-pick, revert, and discard.
+namespace vein_core
+
+pub fn stage_file(repo: str, path: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["add", "--", path.clone()])?
+}
+
+pub fn unstage_file(repo: str, path: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if (try run_git(repo, ["restore", "--staged", "--", path.clone()])).ok() is .None {
+        let _ = run_git(repo, ["rm", "--cached", "--", path.clone()])?
+    }
+}
+
+pub fn stage_all(repo: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["add", "-A"])?
+}
+
+pub fn unstage_all(repo: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if (try run_git(repo, ["reset", "HEAD"])).ok() is .None {
+        let _ = run_git(repo, ["rm", "--cached", "-r", "."])?
+    }
+}
+
+pub fn stage_hunk(repo: str, fd: FileDiff, hunk_idx: u64) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let patch = match build_hunk_patch(fd, hunk_idx) {
+        .Some(p) => p
+        .None => fail .InvalidInput { detail: "hunk index out of bounds" }
+    }
+    let _ = run_git_with_stdin(repo, ["apply", "--cached", "--whitespace=nowarn", "-"], patch)?
+}
+
+pub fn unstage_hunk(repo: str, fd: FileDiff, hunk_idx: u64) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let patch = match build_hunk_patch(fd, hunk_idx) {
+        .Some(p) => p
+        .None => fail .InvalidInput { detail: "hunk index out of bounds" }
+    }
+    let _ = run_git_with_stdin(repo, ["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"], patch)?
+}
+
+pub fn stage_lines(repo: str, fd: FileDiff, hunk_idx: u64, selected_lines: [u64]) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let patch = match build_lines_patch(fd, hunk_idx, selected_lines, false) {
+        .Some(p) => p
+        .None => fail .InvalidInput { detail: "no changed lines selected to stage" }
+    }
+    let _ = run_git_with_stdin(repo, ["apply", "--cached", "--unidiff-zero", "--recount", "--whitespace=nowarn", "-"], patch)?
+}
+
+pub fn unstage_lines(repo: str, fd: FileDiff, hunk_idx: u64, selected_lines: [u64]) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let patch = match build_lines_patch(fd, hunk_idx, selected_lines, true) {
+        .Some(p) => p
+        .None => fail .InvalidInput { detail: "no changed lines selected to unstage" }
+    }
+    let _ = run_git_with_stdin(repo, ["apply", "--cached", "--reverse", "--unidiff-zero", "--recount", "--whitespace=nowarn", "-"], patch)?
+}
+
+pub fn git_commit(repo: str, message: str, amend: bool) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if message.trim().is_empty() {
+        fail .InvalidInput { detail: "commit message cannot be empty" }
+    }
+    if amend {
+        let _ = run_git(repo, ["commit", "--amend", "-m", message.clone()])?
+    } else {
+        let _ = run_git(repo, ["commit", "-m", message.clone()])?
+    }
+}
+
+pub fn checkout_branch(repo: str, name: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if (try run_git(repo, ["switch", name.clone()])).ok() is .None {
+        let _ = run_git(repo, ["checkout", name.clone()])?
+    }
+}
+
+pub fn create_branch(repo: str, name: str, start_point: str, switch_to: bool) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if name.trim().is_empty() {
+        fail .InvalidInput { detail: "branch name cannot be empty" }
+    }
+    if switch_to {
+        if start_point.is_empty() {
+            let _ = run_git(repo, ["switch", "-c", name.clone()])?
+        } else {
+            let _ = run_git(repo, ["switch", "-c", name.clone(), start_point.clone()])?
+        }
+    } else {
+        if start_point.is_empty() {
+            let _ = run_git(repo, ["branch", name.clone()])?
+        } else {
+            let _ = run_git(repo, ["branch", name.clone(), start_point.clone()])?
+        }
+    }
+}
+
+pub fn rename_branch(repo: str, old_name: str, new_name: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["branch", "-m", old_name.clone(), new_name.clone()])?
+}
+
+pub fn delete_local_branch(repo: str, name: str, force: bool) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let flag = if force { "-D" } else { "-d" }
+    let _ = run_git(repo, ["branch", flag, name.clone()])?
+}
+
+pub fn delete_remote_branch(repo: str, remote: str, branch: str, secret: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    let _ = run_git_askpass(repo, ["push", remote.clone(), "--delete", branch.clone()], secret)?
+}
+
+pub fn create_tag(repo: str, name: str, target: str, message: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if message.trim().is_empty() {
+        if target.is_empty() {
+            let _ = run_git(repo, ["tag", name.clone()])?
+        } else {
+            let _ = run_git(repo, ["tag", name.clone(), target.clone()])?
+        }
+    } else {
+        if target.is_empty() {
+            let _ = run_git(repo, ["tag", "-a", name.clone(), "-m", message.clone()])?
+        } else {
+            let _ = run_git(repo, ["tag", "-a", name.clone(), target.clone(), "-m", message.clone()])?
+        }
+    }
+}
+
+pub fn delete_tag(repo: str, name: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["tag", "-d", name.clone()])?
+}
+
+pub fn git_fetch(repo: str, remote: str, secret: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    if remote.is_empty() {
+        let _ = run_git_askpass(repo, ["fetch", "--all", "--prune"], secret)?
+    } else {
+        let _ = run_git_askpass(repo, ["fetch", remote.clone(), "--prune"], secret)?
+    }
+}
+
+/// Reads the user's `pull.rebase` / `pull.ff` settings for `repo`.
+pub fn get_pull_strategy(repo: str) -> PullStrategy needs { std.sys.Process, std.sys.Env } {
+    let rebase = (try run_git(repo, ["config", "--get", "pull.rebase"])).ok()
+    if rebase is .Some(o) {
+        let v = o.stdout.trim()
+        if v == "true" || v == "merges" || v == "interactive" { return .Rebase }
+        if v == "false" { return .Merge }
+    }
+    let ff = (try run_git(repo, ["config", "--get", "pull.ff"])).ok()
+    if ff is .Some(o) {
+        if o.stdout.trim() == "only" { return .FastForwardOnly }
+    }
+    .Unset
+}
+
+/// Persists `pull.rebase` (and `pull.ff` if needed) in this repository's local config.
+pub fn set_pull_strategy(repo: str, strategy: PullStrategy) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    match strategy {
+        .Merge => { let _ = run_git(repo, ["config", "--local", "pull.rebase", "false"])? }
+        .Rebase => { let _ = run_git(repo, ["config", "--local", "pull.rebase", "true"])? }
+        .FastForwardOnly => { let _ = run_git(repo, ["config", "--local", "pull.ff", "only"])? }
+        .Unset => {}
+    }
+}
+
+pub fn git_pull(repo: str, strategy: PullStrategy, secret: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    match strategy {
+        .Rebase => { let _ = run_git_askpass(repo, ["pull", "--rebase"], secret)? }
+        .Merge => { let _ = run_git_askpass(repo, ["pull", "--no-rebase"], secret)? }
+        .FastForwardOnly => { let _ = run_git_askpass(repo, ["pull", "--ff-only"], secret)? }
+        .Unset => { let _ = run_git_askpass(repo, ["pull"], secret)? }
+    }
+}
+
+/// Pushes to remote. Force push ALWAYS uses `--force-with-lease`, never raw `--force`.
+pub fn git_push(repo: str, remote: str, branch: str, force_with_lease: bool, secret: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    let args: Vec<str> = ["push"]
+    if force_with_lease { args.push("--force-with-lease") }
+    if !remote.is_empty() { args.push(remote.clone()) }
+    if !branch.is_empty() { args.push(branch.clone()) }
+    let _ = run_git_askpass(repo, args, secret)?
+}
+
+pub fn git_merge(repo: str, branch: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["merge", branch.clone()])?
+}
+
+pub fn git_merge_abort(repo: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["merge", "--abort"])?
+}
+
+pub fn stash_list(repo: str) -> Vec<StashEntry> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_git(repo, ["stash", "list", "--format=%gd%x1f%s"])?
+    let entries: Vec<StashEntry> = []
+    let lines = out.stdout.split("\n")
+    let idx: u64 = 0
+    for line in lines {
+        if line.trim().is_empty() { continue }
+        if (try line.find("\x1f")).ok() is .Some(pos) {
+            entries.push(StashEntry { index: idx, reference: line[0..pos].clone(), message: line[(pos + 1)..line.len()].clone() })
+            idx += 1
+        }
+    }
+    entries
+}
+
+pub fn stash_push(repo: str, message: str, include_untracked: bool) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let args: Vec<str> = ["stash", "push"]
+    if include_untracked { args.push("-u") }
+    if !message.trim().is_empty() {
+        args.push("-m")
+        args.push(message.clone())
+    }
+    let _ = run_git(repo, args)?
+}
+
+pub fn stash_pop(repo: str, reference: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if reference.is_empty() { let _ = run_git(repo, ["stash", "pop"])? }
+    else { let _ = run_git(repo, ["stash", "pop", reference.clone()])? }
+}
+
+pub fn stash_apply(repo: str, reference: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if reference.is_empty() { let _ = run_git(repo, ["stash", "apply"])? }
+    else { let _ = run_git(repo, ["stash", "apply", reference.clone()])? }
+}
+
+pub fn stash_drop(repo: str, reference: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if reference.is_empty() { let _ = run_git(repo, ["stash", "drop"])? }
+    else { let _ = run_git(repo, ["stash", "drop", reference.clone()])? }
+}
+
+pub fn cherry_pick(repo: str, oid: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["cherry-pick", oid.clone()])?
+}
+
+pub fn revert_commit(repo: str, oid: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["revert", "--no-edit", oid.clone()])?
+}
+
+/// Discards Pending Changes for `paths` (always pair with `take_snapshot` first!).
+pub fn discard_files(repo: str, paths: [str]) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    if paths.is_empty() { return }
+    let status = git_status(repo)?
+    let tracked: Vec<str> = []
+    let untracked: Vec<str> = []
+    for p in paths {
+        let is_untracked = false
+        for f in status.files {
+            if f.path == p && f.kind == .Untracked { is_untracked = true }
+        }
+        if is_untracked { untracked.push(p.clone()) } else { tracked.push(p.clone()) }
+    }
+    if !tracked.is_empty() {
+        let args: Vec<str> = ["restore", "--staged", "--worktree", "--"]
+        for p in tracked { args.push(p.clone()) }
+        let _ = run_git(repo, args)?
+    }
+    for p in untracked {
+        let full = std.path.join(repo, p)
+        if std.sys.Fs.exists(full) catch { _ => false } {
+            std.sys.Fs.remove(full) catch { e => fail .IoFailed { detail: "remove untracked ${e.path}: ${e.kind}" } }
+        }
+    }
+}

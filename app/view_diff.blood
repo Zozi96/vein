@@ -1,0 +1,236 @@
+/// Diff pane supporting Unified (default) and Side-by-Side modes, Blame view,
+/// `pkg/syntax` highlighting for supported languages, line & hunk staging in BOTH modes,
+/// orange (#FF9466 "−") / teal (#5CC8B0 "+"), fractional scroll, CJK/emoji click accuracy,
+/// and drag-past-edge auto-scroll.
+namespace vein
+
+priv const DIFF_VISIBLE_ROWS: u64 = 16
+
+priv fn is_diff_line_selected(tab: RepoTabState, hunk_idx: u64, line_idx: u64) -> bool {
+    if tab.selected_diff_hunk != hunk_idx { return false }
+    for x in tab.selected_diff_lines {
+        if x == line_idx { return true }
+    }
+    false
+}
+
+priv fn draw_highlighted_text(mut v: ui.View<Msg>, key: str, path: str, text: str, font: ui.Font) {
+    let spans = vein_core.highlight_line(path, text)
+    if spans.is_empty() {
+        let st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font })
+        v.text(key, " ", st)
+        return
+    }
+    v.row(key, ui.Box { gap: 0.0 }) { mut v =>
+        for si in 0..spans.len() {
+            let sp = spans[si]
+            if sp.end > text.len() || sp.start >= sp.end { continue }
+            let seg = text[sp.start..sp.end].clone()
+            let st = v.style(ui.Style { color: .Some(syntax_tone_color(sp.tone)), font })
+            v.text("sp_$si", seg, st)
+        }
+    }
+}
+
+pub fn draw_diff_pane(s: AppState, tab: RepoTabState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let st = v.style(panel_style(COLOR_BG))
+    let hdr_st = v.style(ui.Style { bg: .Some(rgb(COLOR_SURFACE)), pad: ui.Insets.xy(10.0, 4.0), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)) })
+    let hdr_txt = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(11.0) })
+    let btn_idle = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), color: .Some(rgb(COLOR_MUTED)), radius: 4.0, pad: ui.Insets.xy(7.0, 2.0), font: font_sans(11.0) })
+    let btn_on = v.style(ui.Style { bg: .Some(rgb(COLOR_CRIMSON)), color: .Some(rgb(0xFFFFFFu32)), radius: 4.0, pad: ui.Insets.xy(7.0, 2.0), font: font_sans(11.0) })
+    let mono = font_mono(12.0)
+    let adv = std.num.max(v.measure_text("0", mono), 1.0)
+    let dim_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: mono })
+
+    v.col("diff_pane", ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+        v.row("diff_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+            let title = if !tab.current_diffs.is_empty() {
+                "${vein_core.tr(loc, .PaneDiff)} — ${tab.current_diffs[0].new_path}"
+            } else {
+                vein_core.tr(loc, .PaneDiff)
+            }
+            v.text("dh_title", title, hdr_txt)
+            v.row("dh_modes", ui.Box { gap: 4.0 }) { mut v =>
+                let u_st = if s.config.diff_mode == .Unified && !tab.blame_active { btn_on } else { btn_idle }
+                let sbs_st = if s.config.diff_mode == .SideBySide && !tab.blame_active { btn_on } else { btn_idle }
+                let b_st = if tab.blame_active { btn_on } else { btn_idle }
+                v.button_styled("dm_uni", vein_core.tr(loc, .BtnUnified), u_st, .SetDiffMode { mode: .Unified })
+                v.button_styled("dm_sbs", vein_core.tr(loc, .BtnSideBySide), sbs_st, .SetDiffMode { mode: .SideBySide })
+                v.button_styled("dm_blm", vein_core.tr(loc, .BtnBlame), b_st, .ToggleBlame)
+            }
+        }
+
+        if tab.blame_active {
+            v.scroll("blame_scroll", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets.all(6.0) }) { mut v =>
+                for i in 0..tab.blame_lines.len() {
+                    let bl = tab.blame_lines[i]
+                    v.row_at("blm", i, ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        v.text("sha", bl.short_oid, dim_st)
+                        v.text("auth", bl.author, dim_st)
+                        v.text("ln", "${bl.line_no}", dim_st)
+                        v.text("txt", bl.text, dim_st)
+                    }
+                }
+            }
+        } else if tab.current_diffs.is_empty() {
+            v.text("diff_empty", vein_core.tr(loc, .NoFileSelected), dim_st)
+        } else {
+            let fd = tab.current_diffs[0]
+            if fd.is_binary {
+                v.text("diff_bin", vein_core.tr(loc, .BinaryFileNotice), dim_st)
+            } else {
+                let staged_view = tab.right_mode == .PendingChanges && tab.selected_file_staged
+                let show_stage_ui = tab.right_mode == .PendingChanges
+                v.scroll("diff_body", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets.all(4.0) }) { mut v =>
+                    if s.config.diff_mode == .Unified {
+                        draw_unified_diff(loc, tab, fd, show_stage_ui, staged_view, mono, mut v)
+                    } else {
+                        draw_side_by_side_diff(loc, tab, fd, show_stage_ui, staged_view, mono, mut v)
+                    }
+                }
+                v.on_input { move e =>
+                    let fy = (e.y - 4.0) / DIFF_ROW_H
+                    let row = tab.diff_scroll.top + (if fy > 0.0 { fy.to_u64() } else { 0 })
+                    let rel_x = e.x - 64.0 + tab.diff_scroll.x
+                    match e.kind {
+                        .Down { button, clicks } => if button == .Left { .Send(.DiffPress { row, rel_x, cell_adv: adv, shift: e.mods.shift, clicks }) } else { .Pass }
+                        .Move => if tab.pointer_down { .Send(.DiffDrag { row, rel_x, cell_adv: adv, y: e.y, pane_h: e.rect.h }) } else { .Pass }
+                        .Up | .Cancel => .Send(.PointerRelease)
+                        .Wheel { dx, dy, .. } => {
+                            if e.mods.shift && dx == 0.0 { .Send(.DiffScroll { dx: dy, dy_rows: 0.0 }) }
+                            else { .Send(.DiffScroll { dx, dy_rows: dy / DIFF_ROW_H }) }
+                        }
+                        .Key { key, .. } => {
+                            if (e.mods.cmd || e.mods.ctrl) && (key is .Char { ch } && (ch == 97u32 || ch == 99u32)) {
+                                .Send(.DiffKey { key, mods: e.mods })
+                            } else if key is .Up | .Down | .Left | .Right | .Home | .End | .PageUp | .PageDown {
+                                .Send(.DiffKey { key, mods: e.mods })
+                            } else { .Pass }
+                        }
+                        _ => .Pass
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_unified_diff(loc: vein_core.Locale, tab: RepoTabState, fd: vein_core.FileDiff, show_stage_ui: bool, staged_view: bool, mono: ui.Font, mut v: ui.View<Msg>) {
+    let hunk_st = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), pad: ui.Insets.xy(8.0, 3.0), radius: 3.0 })
+    let hunk_txt = v.style(ui.Style { color: .Some(rgb(0x89DDFFu32)), font: mono })
+    let btn_st = v.style(btn_secondary_style())
+    let num_st = v.style(ui.Style { color: .Some(rgb(COLOR_DIM)), font: mono })
+    let add_bg = v.style(ui.Style { bg: .Some(rgb(COLOR_ADDED_BG)), pad: ui.Insets.xy(4.0, 1.0) })
+    let del_bg = v.style(ui.Style { bg: .Some(rgb(COLOR_REMOVED_BG)), pad: ui.Insets.xy(4.0, 1.0) })
+    let ctx_bg = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), pad: ui.Insets.xy(4.0, 1.0) })
+    let sel_bg = v.style(ui.Style { bg: .Some(rgb(COLOR_SELECTION_BG)), pad: ui.Insets.xy(4.0, 1.0) })
+    let add_mark = v.style(ui.Style { color: .Some(rgb(COLOR_ADDED)), font: mono })
+    let del_mark = v.style(ui.Style { color: .Some(rgb(COLOR_REMOVED)), font: mono })
+
+    for hi in 0..fd.hunks.len() {
+        let h = fd.hunks[hi]
+        v.row_at("hk", hi, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: hunk_st }) { mut v =>
+            v.text("hh", h.header, hunk_txt)
+            if show_stage_ui {
+                v.row("ha", ui.Box { gap: 4.0 }) { mut v =>
+                    if staged_view {
+                        v.button_styled("uh", vein_core.tr(loc, .BtnUnstageHunk), btn_st, .UnstageHunk { hunk_idx: hi })
+                        if tab.selected_diff_hunk == hi && !tab.selected_diff_lines.is_empty() {
+                            v.button_styled("ul", vein_core.tr(loc, .BtnUnstageLines), btn_st, .UnstageSelectedLines { hunk_idx: hi })
+                        }
+                    } else {
+                        v.button_styled("sh", vein_core.tr(loc, .BtnStageHunk), btn_st, .StageHunk { hunk_idx: hi })
+                        if tab.selected_diff_hunk == hi && !tab.selected_diff_lines.is_empty() {
+                            v.button_styled("sl", vein_core.tr(loc, .BtnStageLines), btn_st, .StageSelectedLines { hunk_idx: hi })
+                        }
+                    }
+                }
+            }
+        }
+        for li in 0..h.lines.len() {
+            let ln = h.lines[li]
+            let is_sel = is_diff_line_selected(tab, hi, li)
+            let row_st = if is_sel { sel_bg }
+                else if ln.kind == .Add { add_bg }
+                else if ln.kind == .Del { del_bg }
+                else { ctx_bg }
+            let marker = if ln.kind == .Add { "+" } else if ln.kind == .Del { "−" } else { " " }
+            let mk_st = if ln.kind == .Add { add_mark } else if ln.kind == .Del { del_mark } else { num_st }
+            let old_s = match ln.old_line { .Some(n) => "$n", .None => " " }
+            let new_s = match ln.new_line { .Some(n) => "$n", .None => " " }
+            v.row_at("ln", hi * 10000 + li, ui.Box { w: .Fill, gap: 6.0, style: row_st }) { mut v =>
+                v.text("o", old_s, num_st)
+                v.text("n", new_s, num_st)
+                v.text("m", marker, mk_st)
+                draw_highlighted_text(mut v, "code", fd.new_path, ln.text, mono)
+                if show_stage_ui && (ln.kind == .Add || ln.kind == .Del) {
+                    v.on_click(.ToggleDiffLineSelect { hunk_idx: hi, line_idx: li })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_side_by_side_diff(loc: vein_core.Locale, tab: RepoTabState, fd: vein_core.FileDiff, show_stage_ui: bool, staged_view: bool, mono: ui.Font, mut v: ui.View<Msg>) {
+    let rows = vein_core.to_side_by_side(fd)
+    let hunk_st = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), pad: ui.Insets.xy(8.0, 3.0) })
+    let hunk_txt = v.style(ui.Style { color: .Some(rgb(0x89DDFFu32)), font: mono })
+    let del_bg = v.style(ui.Style { bg: .Some(rgb(COLOR_REMOVED_BG)), pad: ui.Insets.xy(4.0, 1.0) })
+    let add_bg = v.style(ui.Style { bg: .Some(rgb(COLOR_ADDED_BG)), pad: ui.Insets.xy(4.0, 1.0) })
+    let ctx_bg = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), pad: ui.Insets.xy(4.0, 1.0) })
+    let sel_bg = v.style(ui.Style { bg: .Some(rgb(COLOR_SELECTION_BG)), pad: ui.Insets.xy(4.0, 1.0) })
+    let num_st = v.style(ui.Style { color: .Some(rgb(COLOR_DIM)), font: mono })
+    let add_mark = v.style(ui.Style { color: .Some(rgb(COLOR_ADDED)), font: mono })
+    let del_mark = v.style(ui.Style { color: .Some(rgb(COLOR_REMOVED)), font: mono })
+    let btn_st = v.style(btn_secondary_style())
+
+    if show_stage_ui && !tab.selected_diff_lines.is_empty() {
+        let hi = tab.selected_diff_hunk
+        if staged_view {
+            v.button_styled("sbs_ul", vein_core.tr(loc, .BtnUnstageLines), btn_st, .UnstageSelectedLines { hunk_idx: hi })
+        } else {
+            v.button_styled("sbs_sl", vein_core.tr(loc, .BtnStageLines), btn_st, .StageSelectedLines { hunk_idx: hi })
+        }
+    }
+
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.is_hunk_header {
+            v.row_at("sbsh", i, ui.Box { w: .Fill, style: hunk_st }) { mut v =>
+                v.text("h", r.header, hunk_txt)
+            }
+            continue
+        }
+        v.row_at("sbs", i, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            // Left (removed / old)
+            let l_sel = match (r.left_hunk, r.left_line) { (.Some(hi), .Some(li)) => is_diff_line_selected(tab, hi, li), _ => false }
+            let l_st = if l_sel { sel_bg } else if r.left_kind == .Del { del_bg } else { ctx_bg }
+            v.row("L", ui.Box { w: .Fill, gap: 4.0, style: l_st }) { mut v =>
+                let ln_s = match r.left_num { .Some(n) => "$n", .None => " " }
+                v.text("ln", ln_s, num_st)
+                if r.left_kind == .Del { v.text("m", "−", del_mark) }
+                draw_highlighted_text(mut v, "c", fd.old_path, r.left_text, mono)
+                if show_stage_ui && r.left_kind == .Del {
+                    if r.left_hunk is .Some(hi) && r.left_line is .Some(li) {
+                        v.on_click(.ToggleDiffLineSelect { hunk_idx: hi, line_idx: li })
+                    }
+                }
+            }
+            // Right (added / new)
+            let r_sel = match (r.right_hunk, r.right_line) { (.Some(hi), .Some(li)) => is_diff_line_selected(tab, hi, li), _ => false }
+            let r_st = if r_sel { sel_bg } else if r.right_kind == .Add { add_bg } else { ctx_bg }
+            v.row("R", ui.Box { w: .Fill, gap: 4.0, style: r_st }) { mut v =>
+                let rn_s = match r.right_num { .Some(n) => "$n", .None => " " }
+                v.text("rn", rn_s, num_st)
+                if r.right_kind == .Add { v.text("m", "+", add_mark) }
+                draw_highlighted_text(mut v, "c", fd.new_path, r.right_text, mono)
+                if show_stage_ui && r.right_kind == .Add {
+                    if r.right_hunk is .Some(hi) && r.right_line is .Some(li) {
+                        v.on_click(.ToggleDiffLineSelect { hunk_idx: hi, line_idx: li })
+                    }
+                }
+            }
+        }
+    }
+}

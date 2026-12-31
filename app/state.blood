@@ -1,0 +1,254 @@
+/// Full multi-tab application state and message protocol for Vein.
+namespace vein
+
+pub struct RepoTabState {
+    pub tab: vein_core.RepoTab,
+    pub commits: Vec<vein_core.Commit> = [],
+    pub graph_rows: Vec<vein_core.GraphRow> = [],
+    pub branches: Vec<vein_core.Branch> = [],
+    pub tags: Vec<vein_core.Tag> = [],
+    pub remotes: Vec<vein_core.Remote> = [],
+    pub stashes: Vec<vein_core.StashEntry> = [],
+    pub submodules: Vec<vein_core.Submodule> = [],
+    pub worktrees: Vec<vein_core.Worktree> = [],
+    pub lfs_files: Vec<vein_core.LfsFile> = [],
+    pub pending: vein_core.PendingChanges = vein_core.PendingChanges {},
+    pub selected_commit_idx: Option<u64> = .None,
+    pub selected_file_idx: Option<u64> = .None,
+    pub selected_file_staged: bool = false,
+    pub current_diffs: Vec<vein_core.FileDiff> = [],
+    pub selected_diff_lines: Vec<u64> = [],
+    pub selected_diff_hunk: u64 = 0,
+    pub blame_lines: Vec<vein_core.BlameLine> = [],
+    pub blame_active: bool = false,
+    pub right_mode: vein_core.RightPaneMode = .PendingChanges,
+    pub branch_filter: str = "",
+    pub commit_editor: vein_core.Buffer = vein_core.Buffer { wrap: 52 },
+    pub commit_composing: str = "",
+    pub amend: bool = false,
+    pub diff_buffer: vein_core.Buffer = vein_core.Buffer { wrap: 0 },
+    pub diff_scroll: vein_core.ScrollState = vein_core.ScrollState {},
+    pub graph_scroll: vein_core.ScrollState = vein_core.ScrollState {},
+    pub editor_focused: bool = false,
+    pub diff_focused: bool = false,
+    pub pointer_down: bool = false,
+    pub undo: vein_core.UndoStack = vein_core.UndoStack {},
+    pub last_fetch_ns: u64 = 0,
+    pub drag_source_branch: Option<str> = .None,
+    pub active_conflict: Option<vein_core.ConflictFile> = .None,
+    pub rebase_onto: str = "",
+    pub rebase_items: Vec<vein_core.RebaseItem> = [],
+    pub gh_status: vein_core.GhStatus = .NotInstalled,
+    pub prs: Vec<vein_core.PullRequest> = [],
+    pub issues: Vec<vein_core.GhIssue> = [],
+    pub selected_pr_idx: u64 = 0,
+    pub selected_issue_idx: u64 = 0,
+    pub gh_show_issues: bool = false,
+}
+
+@derive(Eq)
+pub struct BranchDropMenu {
+    pub source_branch: str,
+    pub target_branch: str,
+}
+
+@derive(Eq)
+pub enum PendingAuthRetry {
+    None,
+    Fetch,
+    Pull { strategy: vein_core.PullStrategy },
+    Push { remote: str, branch: str, force_with_lease: bool },
+    DeleteRemoteBranch { remote: str, branch: str },
+    Clone { url: str, dest: str },
+}
+
+@derive(Eq)
+pub enum Modal {
+    None,
+    CommandPalette,
+    OpenPath,
+    CloneRepo,
+    CreateBranch,
+    RenameBranch { old_name: str },
+    CreateTag,
+    BranchDrop { menu: BranchDropMenu },
+    ConfirmRemote { action: vein_core.ConfirmAction },
+    PullStrategy,
+    AskPass { prompt: str, retry: PendingAuthRetry },
+    InteractiveRebase,
+    ConflictEditor,
+    GitHubPanel,
+    Settings,
+    AddWorktree,
+    NewPr,
+    NewIssue,
+    IssueComment { number: u64 },
+    PrLineComment { number: u64, path: str, line: u64 },
+}
+
+pub struct AppState {
+    pub config: vein_core.AppConfig = vein_core.AppConfig {},
+    pub locale: vein_core.Locale = .En,
+    pub tabs: Vec<RepoTabState> = [],
+    pub active_tab: u64 = 0,
+    pub modal: Modal = .None,
+    pub notice: str = "",
+    pub error_notice: str = "",
+    /// Request slots drained by the Runner loop (which owns the window clipboard).
+    pub copy_req: Option<str> = .None,
+    pub want_paste: bool = false,
+    /// Shared input buffers for dialogs/forms.
+    pub palette_query: str = "",
+    pub input_path: str = "",
+    pub input_url: str = "",
+    pub input_name: str = "",
+    pub input_title: str = "",
+    pub input_body: str = "",
+    pub input_secret: str = "",
+    pub pull_remember: bool = false,
+    pub last_tick_ns: u64 = 0,
+    pub mock_mode: bool = false,
+    pub git_version_error: str = "",
+    pub lfs_installed: bool = false,
+}
+
+@derive(Eq)
+pub enum Msg {
+    Noop,
+    // Tab & repository management
+    OpenModal { modal: Modal },
+    CloseModal,
+    SelectTab { idx: u64 },
+    CloseTab { idx: u64 },
+    OpenPathSubmit,
+    OpenFolderPicker,
+    OpenRecent { path: str },
+    CloneSubmit,
+    OpenSubmoduleTab { path: str },
+    OpenWorktreeTab { path: str },
+    RefreshActive,
+    // Input fields
+    SetPaletteQuery { text: str },
+    SetInputPath { text: str },
+    SetInputUrl { text: str },
+    SetInputName { text: str },
+    SetInputTitle { text: str },
+    SetInputBody { text: str },
+    SetInputSecret { text: str },
+    SetBranchFilter { text: str },
+    TogglePullRemember,
+    // Graph & Diff selection
+    SelectCommit { idx: u64 },
+    SelectFile { idx: u64, staged: bool },
+    SetDiffMode { mode: vein_core.DiffMode },
+    ToggleBlame,
+    SetRightMode { mode: vein_core.RightPaneMode },
+    // Staging (file, hunk, line in both Unified & Side-by-Side)
+    StageFile { path: str },
+    UnstageFile { path: str },
+    StageAll,
+    UnstageAll,
+    StageHunk { hunk_idx: u64 },
+    UnstageHunk { hunk_idx: u64 },
+    ToggleDiffLineSelect { hunk_idx: u64, line_idx: u64 },
+    StageSelectedLines { hunk_idx: u64 },
+    UnstageSelectedLines { hunk_idx: u64 },
+    // Multi-line commit editor & diff buffer input
+    EditorInsert { text: str },
+    EditorPaste { text: str },
+    EditorCompose { text: str },
+    EditorPress { row: u64, rel_x: f32, cell_adv: f32, shift: bool, clicks: u32 },
+    EditorDrag { row: u64, rel_x: f32, cell_adv: f32 },
+    EditorKey { key: ui.KeyIn, mods: ui.Mods },
+    DiffPress { row: u64, rel_x: f32, cell_adv: f32, shift: bool, clicks: u32 },
+    DiffDrag { row: u64, rel_x: f32, cell_adv: f32, y: f32, pane_h: f32 },
+    DiffScroll { dx: f32, dy_rows: f32 },
+    DiffKey { key: ui.KeyIn, mods: ui.Mods },
+    GraphScroll { dy_rows: f32 },
+    PointerRelease,
+    // Commit, amend, discard (Snapshot), Undo
+    ToggleAmend,
+    CommitSubmit,
+    DiscardFile { path: str },
+    DiscardAll,
+    UndoLast,
+    // Branches, drag-and-drop menu, tags, stash, cherry-pick, revert
+    BranchDragStart { name: str },
+    BranchDropOn { target: str },
+    CheckoutBranch { name: str },
+    CreateBranchSubmit,
+    RenameBranchSubmit { old_name: str },
+    DeleteLocalBranch { name: str, force: bool },
+    RequestDeleteRemoteBranch { remote: str, branch: str },
+    MergeBranch { branch: str },
+    MergeAbort,
+    CreateTagSubmit,
+    DeleteTag { name: str },
+    StashPush,
+    StashPop { reference: str },
+    StashApply { reference: str },
+    StashDrop { reference: str },
+    CherryPick { oid: str },
+    RevertCommit { oid: str },
+    // Remote operations & AskPass & background fetch
+    FetchNow,
+    BackgroundTick { now_ns: u64 },
+    PullRequest,
+    PullExecute { strategy: vein_core.PullStrategy },
+    PushNow,
+    RequestForcePush,
+    ConfirmExecute,
+    AskPassSubmit,
+    ToggleBgFetch,
+    // Interactive rebase
+    StartInteractiveRebase { onto: str },
+    RebaseMoveUp { idx: u64 },
+    RebaseMoveDown { idx: u64 },
+    RebaseCycleAction { idx: u64 },
+    RebaseExecute,
+    RebaseContinue,
+    RebaseAbort,
+    RebaseSkip,
+    // Three-pane conflict editor
+    OpenConflict { path: str },
+    ConflictChoose { hunk_id: u64, choice: vein_core.ConflictChoice },
+    ConflictSaveResolved,
+    // GitHub (gh CLI)
+    OpenGitHub { show_issues: bool },
+    SelectPr { idx: u64 },
+    SelectIssue { idx: u64 },
+    CreatePrSubmit,
+    CheckoutPr { number: u64 },
+    ApprovePr { number: u64 },
+    PrLineReviewSubmit { number: u64, path: str, line: u64 },
+    RequestMergePr { number: u64, title: str, method: str },
+    CreateIssueSubmit,
+    IssueCommentSubmit { number: u64 },
+    BranchFromIssue { number: u64, title: str },
+    // Large repos
+    UpdateSubmodules,
+    AddWorktreeSubmit,
+    LfsFetch,
+    LfsPull,
+    // Shell, settings, command palette
+    OpenInTerminal,
+    SetLocale { pref: vein_core.Locale },
+    RunCommand { id: vein_core.CommandId },
+}
+
+pub fn AppState.new(cfg: vein_core.AppConfig, sys_locale: vein_core.Locale) -> AppState {
+    let resolved = match cfg.locale {
+        .System => sys_locale
+        other => other
+    }
+    AppState { config: cfg.clone(), locale: resolved }
+}
+
+pub fn AppState.active_tab_index(s: AppState) -> Option<u64> {
+    if s.tabs.is_empty() { return .None }
+    .Some(if s.active_tab < s.tabs.len() { s.active_tab } else { s.tabs.len() - 1 })
+}
+
+pub fn has_active_tab(s: AppState) -> bool {
+    !s.tabs.is_empty()
+}

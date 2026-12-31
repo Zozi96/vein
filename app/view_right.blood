@@ -1,0 +1,175 @@
+/// Right pane: Commit Details or Pending Changes (with multi-line commit editor,
+/// IME dead-key composition underline, Amend toggle, crimson #B3132F Commit button,
+/// and Snapshot-backed Discard without confirmation dialogs).
+namespace vein
+
+priv fn paint_commit_editor(mut v: ui.View<Msg>, tab: RepoTabState, mono: ui.Font) {
+    let b = tab.commit_editor
+    let rows = b.rows()
+    let (lo, hi) = b.span()
+    let last = std.num.min(7, rows.len())
+    for k in 0..last {
+        let r = rows[k]
+        let y = EDITOR_PAD + k.to_f32() * EDITOR_ROW_H
+        let a = std.num.max(lo, r.start)
+        let z = std.num.min(hi, r.end)
+        if lo < hi && a <= z && lo <= r.end && hi > r.start {
+            let x0 = if a > r.start { v.measure_text(b.text[r.start..a].clone(), mono) } else { 0.0 }
+            let w = if z > a { v.measure_text(b.text[a..z].clone(), mono) } else { 0.0 }
+            let tail: f32 = if r.hard && hi > r.end { 6.0 } else { 0.0 }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(EDITOR_PAD + x0, y, w + tail, EDITOR_ROW_H), fill: rgb(COLOR_SELECTION_BG) })
+        }
+        if r.end > r.start {
+            let _ = v.paint_text(b.text[r.start..r.end].clone(), ui.PaintText { at: ui.Rect.new(EDITOR_PAD, y + 2.0, 2000.0, 16.0), color: rgb(COLOR_TEXT), font: mono })
+        }
+    }
+    if tab.editor_focused {
+        let (crow, _) = b.place(rows, b.caret)
+        if crow < 7 {
+            let y = EDITOR_PAD + crow.to_f32() * EDITOR_ROW_H
+            let cx = EDITOR_PAD + (if b.caret > rows[crow].start { v.measure_text(b.text[rows[crow].start..b.caret].clone(), mono) } else { 0.0 })
+            let cw: f32 = if tab.commit_composing.is_empty() { 0.0 } else { v.measure_text(tab.commit_composing, mono) }
+            if cw > 0.0 {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx, y, cw, EDITOR_ROW_H), fill: rgb(COLOR_ELEVATED) })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx, y + 16.0, cw, 1.5), fill: rgb(COLOR_CURRENT_LANE) })
+                let _ = v.paint_text(tab.commit_composing, ui.PaintText { at: ui.Rect.new(cx, y + 2.0, cw + 4.0, 16.0), color: rgb(COLOR_TEXT), font: mono })
+            }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx + cw, y + 1.0, 1.5, 16.0), fill: rgb(COLOR_CURRENT_LANE) })
+        }
+    }
+}
+
+pub fn draw_right_pane(s: AppState, tab: RepoTabState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let st = v.style(panel_style(COLOR_SURFACE))
+    let tab_on = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), border_w: 1.0, border: .Some(rgb(COLOR_CRIMSON)), color: .Some(rgb(COLOR_TEXT)), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0), font: font_sans(11.0) })
+    let tab_off = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)), color: .Some(rgb(COLOR_MUTED)), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0), font: font_sans(11.0) })
+
+    v.col("right_pane", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0), style: st }) { mut v =>
+        v.row("right_switch", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            let pc_st = if tab.right_mode == .PendingChanges { tab_on } else { tab_off }
+            let cd_st = if tab.right_mode == .CommitDetails { tab_on } else { tab_off }
+            v.button_styled("rm_pc", "${vein_core.tr(loc, .PanePendingChanges)} (${tab.pending.files.len()})", pc_st, .SetRightMode { mode: .PendingChanges })
+            v.button_styled("rm_cd", vein_core.tr(loc, .PaneCommitDetails), cd_st, .SetRightMode { mode: .CommitDetails })
+        }
+
+        if tab.right_mode == .CommitDetails {
+            draw_commit_details(loc, tab, mut v)
+        } else {
+            draw_pending_changes(loc, tab, mut v)
+        }
+    }
+}
+
+priv fn draw_commit_details(loc: vein_core.Locale, tab: RepoTabState, mut v: ui.View<Msg>) {
+    let lbl_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(11.0) })
+    let val_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(12.0) })
+    let mono_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_mono(11.0) })
+    let btn_st = v.style(btn_secondary_style())
+
+    match tab.selected_commit_idx {
+        .None => v.text("no_cd", vein_core.tr(loc, .NoCommitSelected), lbl_st)
+        .Some(ci) => {
+            if ci >= tab.commits.len() {
+                v.text("no_cd2", vein_core.tr(loc, .NoCommitSelected), lbl_st)
+            } else {
+                let c = tab.commits[ci]
+                v.scroll("cd_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("cd_subj", c.subject, val_st)
+                    if !c.body.is_empty() { v.text("cd_body", c.body, lbl_st) }
+                    v.text("cd_hash_l", "${vein_core.tr(loc, .CommitHash)}: ${c.oid}", mono_st)
+                    v.text("cd_auth_l", "${vein_core.tr(loc, .CommitAuthor)}: ${c.author} <${c.author_email}>", lbl_st)
+                    v.text("cd_date_l", "${vein_core.tr(loc, .CommitDate)}: ${c.date_short}", lbl_st)
+                    v.row("cd_acts", ui.Box { gap: 4.0 }) { mut v =>
+                        v.button_styled("cd_cp", "Cherry-pick", btn_st, .CherryPick { oid: c.oid.clone() })
+                        v.button_styled("cd_rv", "Revert", btn_st, .RevertCommit { oid: c.oid.clone() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_pending_changes(loc: vein_core.Locale, tab: RepoTabState, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(11.0) })
+    let file_st = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), hover_bg: .Some(rgb(COLOR_HOVER)), color: .Some(rgb(COLOR_TEXT)), radius: 4.0, pad: ui.Insets.xy(6.0, 3.0), font: font_mono(11.0) })
+    let mini_btn = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)), color: .Some(rgb(COLOR_MUTED)), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0), font: font_sans(10.0) })
+    let pri_btn = v.style(btn_primary_style())
+    let sec_btn = v.style(btn_secondary_style())
+    let dng_btn = v.style(btn_danger_style())
+    let mono = font_mono(12.0)
+    let adv = std.num.max(v.measure_text("0", mono), 1.0)
+    let ed_border = if tab.editor_focused { COLOR_CRIMSON } else { COLOR_BORDER }
+    let ed_st = v.style(card_style(COLOR_BG, ed_border))
+
+    v.scroll("pc_files", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        if tab.pending.files.is_empty() {
+            v.text("pc_empty", vein_core.tr(loc, .NoPendingChanges), hdr_st)
+        } else {
+            v.row("pc_bulk", ui.Box { gap: 4.0 }) { mut v =>
+                v.button_styled("stage_all", "${vein_core.tr(loc, .BtnStage)} all", mini_btn, .StageAll)
+                v.button_styled("unstage_all", "${vein_core.tr(loc, .BtnUnstage)} all", mini_btn, .UnstageAll)
+                v.button_styled("discard_all", vein_core.tr(loc, .BtnDiscard), dng_btn, .DiscardAll)
+            }
+            v.text("hdr_staged", vein_core.tr(loc, .SectionStaged), hdr_st)
+            for i in 0..tab.pending.files.len() {
+                let f = tab.pending.files[i]
+                if !f.staged { continue }
+                v.row_at("sf", i, ui.Box { w: .Fill, align: .Center, gap: 3.0 }) { mut v =>
+                    v.button_styled("sel", f.path, file_st, .SelectFile { idx: i, staged: true })
+                    v.button_styled("un", "−", mini_btn, .UnstageFile { path: f.path.clone() })
+                }
+            }
+            v.text("hdr_unstaged", vein_core.tr(loc, .SectionUnstaged), hdr_st)
+            for i in 0..tab.pending.files.len() {
+                let f = tab.pending.files[i]
+                if !f.unstaged || f.kind == .Conflicted { continue }
+                v.row_at("uf", i, ui.Box { w: .Fill, align: .Center, gap: 3.0 }) { mut v =>
+                    v.button_styled("sel", f.path, file_st, .SelectFile { idx: i, staged: false })
+                    v.button_styled("st", "+", mini_btn, .StageFile { path: f.path.clone() })
+                    v.button_styled("ds", "×", mini_btn, .DiscardFile { path: f.path.clone() })
+                }
+            }
+            v.text("hdr_conf", vein_core.tr(loc, .SectionConflicted), hdr_st)
+            for i in 0..tab.pending.files.len() {
+                let f = tab.pending.files[i]
+                if f.kind != .Conflicted { continue }
+                v.row_at("cf", i, ui.Box { w: .Fill, align: .Center, gap: 3.0 }) { mut v =>
+                    v.button_styled("res", "${vein_core.tr(loc, .BtnResolve)}: ${f.path}", dng_btn, .OpenConflict { path: f.path.clone() })
+                }
+            }
+        }
+    }
+
+    // Accessible label for the custom painted multi-line commit editor (fixes prototype fault #4).
+    v.label(vein_core.tr(loc, .CommitMessagePlaceholder))
+    v.col("commit_editor", ui.Box { w: .Fill, h: .Fixed { pt: EDITOR_PAD * 2.0 + EDITOR_ROW_H * 7.0 }, style: ed_st }) { mut v =>
+        paint_commit_editor(mut v, tab, mono)
+    }
+    v.on_input { move e =>
+        let fy = (e.y - EDITOR_PAD) / EDITOR_ROW_H
+        let row = if fy > 0.0 { fy.to_u64() } else { 0 }
+        let rel_x = e.x - EDITOR_PAD
+        match e.kind {
+            .Down { button, clicks } => if button == .Left { .Send(.EditorPress { row, rel_x, cell_adv: adv, shift: e.mods.shift, clicks }) } else { .Pass }
+            .Move => if tab.pointer_down { .Send(.EditorDrag { row, rel_x, cell_adv: adv }) } else { .Pass }
+            .Up | .Cancel => .Send(.PointerRelease)
+            .Text { text } => .Send(.EditorInsert { text: text.clone() })
+            .Composing { text, .. } => .Send(.EditorCompose { text: text.clone() })
+            .Key { key, .. } => {
+                if key is .Enter | .Space | .Backspace | .Delete | .Left | .Right | .Up | .Down | .Home | .End {
+                    .Send(.EditorKey { key, mods: e.mods })
+                } else if (e.mods.cmd || e.mods.ctrl) && (key is .Char { ch } && (ch == 97u32 || ch == 99u32 || ch == 118u32 || ch == 120u32 || ch == 122u32)) {
+                    .Send(.EditorKey { key, mods: e.mods })
+                } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+
+    v.row("commit_footer", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+        let am_st = if tab.amend { pri_btn } else { sec_btn }
+        v.button_styled("btn_amend", vein_core.tr(loc, .BtnAmend), am_st, .ToggleAmend)
+        v.button_styled("btn_commit", vein_core.tr(loc, .BtnCommit), pri_btn, .CommitSubmit)
+    }
+}

@@ -1,0 +1,137 @@
+/// Large repository support (Milestone 5): Submodules, Worktrees, and Git LFS.
+namespace vein_core
+
+pub fn list_submodules(repo: str) -> Vec<Submodule> needs { std.sys.Process, std.sys.Env } {
+    let out = run_git(repo, ["submodule", "status"]) catch { _ => return [] }
+    let subs: Vec<Submodule> = []
+    for line in out.stdout.split("\n") {
+        if line.len() < 42 { continue }
+        let prefix = line.byte(0)
+        let initialized = prefix != '-'
+        let status = if prefix == '-' { "uninitialized" } else if prefix == '+' { "modified" } else if prefix == 'U' { "conflict" } else { "clean" }
+        let rest = line[1..line.len()].trim()
+        let sp = (try rest.find(" ")).ok()
+        if sp is .Some(pos) {
+            let oid = rest[0..pos].clone()
+            let tail = rest[(pos + 1)..rest.len()].trim()
+            let sp2 = (try tail.find(" ")).ok()
+            let path = if sp2 is .Some(p2) { tail[0..p2].clone() } else { tail.clone() }
+            subs.push(Submodule { name: repo_display_name(path), path, oid, status, initialized })
+        }
+    }
+    subs
+}
+
+pub fn update_submodule(repo: str, path: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if path.is_empty() {
+        let _ = run_git(repo, ["submodule", "update", "--init", "--recursive"])?
+    } else {
+        let _ = run_git(repo, ["submodule", "update", "--init", "--", path.clone()])?
+    }
+}
+
+/// Parses `git worktree list --porcelain` output.
+pub fn parse_worktrees_porcelain(raw: str) -> Vec<Worktree> {
+    let wts: Vec<Worktree> = []
+    let cur_path = ""
+    let cur_oid = ""
+    let cur_branch = ""
+    let cur_detached = false
+    let cur_bare = false
+    let is_first = true
+
+    for line in raw.split("\n") {
+        let t = line.trim()
+        if t.is_empty() {
+            if !cur_path.is_empty() {
+                wts.push(Worktree {
+                    path: move cur_path,
+                    head_oid: move cur_oid,
+                    branch: move cur_branch,
+                    is_main: is_first,
+                    is_detached: cur_detached,
+                    is_bare: cur_bare,
+                })
+                cur_path = ""
+                cur_oid = ""
+                cur_branch = ""
+                cur_detached = false
+                cur_bare = false
+                is_first = false
+            }
+            continue
+        }
+        if t.starts_with("worktree ") {
+            cur_path = t[9..t.len()].clone()
+        } else if t.starts_with("HEAD ") {
+            cur_oid = t[5..t.len()].clone()
+        } else if t.starts_with("branch ") {
+            let b = t[7..t.len()]
+            cur_branch = if b.starts_with("refs/heads/") { b[11..b.len()].clone() } else { b.clone() }
+        } else if t == "detached" {
+            cur_detached = true
+        } else if t == "bare" {
+            cur_bare = true
+        }
+    }
+    if !cur_path.is_empty() {
+        wts.push(Worktree {
+            path: move cur_path,
+            head_oid: move cur_oid,
+            branch: move cur_branch,
+            is_main: is_first,
+            is_detached: cur_detached,
+            is_bare: cur_bare,
+        })
+    }
+    wts
+}
+
+pub fn list_worktrees(repo: str) -> Vec<Worktree> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_git(repo, ["worktree", "list", "--porcelain"])?
+    parse_worktrees_porcelain(out.stdout)
+}
+
+pub fn add_worktree(repo: str, path: str, branch: str, create_branch: bool) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    if create_branch {
+        let _ = run_git(repo, ["worktree", "add", "-b", branch.clone(), path.clone()])?
+    } else {
+        let _ = run_git(repo, ["worktree", "add", path.clone(), branch.clone()])?
+    }
+}
+
+pub fn remove_worktree(repo: str, path: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["worktree", "remove", path.clone()])?
+}
+
+pub fn lfs_available() -> bool needs { std.sys.Process, std.sys.Env } {
+    let res = (try run_git("", ["lfs", "version"])).ok()
+    res is .Some(_)
+}
+
+pub fn lfs_files(repo: str) -> Vec<LfsFile> needs { std.sys.Process, std.sys.Env } {
+    let out = (try run_git(repo, ["lfs", "ls-files", "-l"])).ok()
+    let files: Vec<LfsFile> = []
+    if out is .Some(o) {
+        for line in o.stdout.split("\n") {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            let parts = t.split(" ")
+            if parts.len() >= 3 {
+                let oid = parts[0].clone()
+                let downloaded = parts[1] == "*"
+                let path = tok_after_spaces(t, 2)
+                files.push(LfsFile { path, oid, downloaded })
+            }
+        }
+    }
+    files
+}
+
+pub fn lfs_fetch(repo: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["lfs", "fetch"])?
+}
+
+pub fn lfs_pull(repo: str) needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = run_git(repo, ["lfs", "pull"])?
+}

@@ -1,0 +1,7 @@
+target/
+out/
+.blood-cache/
+*.png
+*.log
+/vein
+/spike

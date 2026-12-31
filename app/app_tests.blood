@@ -1,0 +1,121 @@
+namespace vein
+
+priv fn mock_app() -> AppState {
+    make_sample_state()
+}
+
+test "headless UI draws 4-pane workspace in Unified and Side-by-Side modes" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, ui.desktop.Host.Memory } {
+        let scene = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let s = mock_app()
+        let _ = scene.step_outline_with(s, mut shell, text, draw)
+        assert s.config.diff_mode == .Unified
+
+        let cmds = ui.Cmds<Msg>.new()
+        on(mut s, .SetDiffMode { mode: .SideBySide }, mut cmds)
+        let _ = scene.step_outline_with(s, mut shell, text, draw)
+        assert s.config.diff_mode == .SideBySide
+
+        on(mut s, .ToggleDiffLineSelect { hunk_idx: 0, line_idx: 1 }, mut cmds)
+        assert s.tabs[0].selected_diff_lines.len() == 1
+        let _ = scene.step_outline_with(s, mut shell, text, draw)
+    }
+}
+
+test "commit editor supports dead-key composition, clipboard request slots, and fractional scroll" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, ui.desktop.Host.Memory } {
+        let s = mock_app()
+        let cmds = ui.Cmds<Msg>.new()
+        on(mut s, .EditorInsert { text: "hola " }, mut cmds)
+        on(mut s, .EditorCompose { text: "´" }, mut cmds)
+        assert s.tabs[0].commit_composing == "´"
+        on(mut s, .EditorInsert { text: "á" }, mut cmds)
+        assert s.tabs[0].commit_composing.is_empty()
+        assert s.tabs[0].commit_editor.text == "hola á"
+
+        // Cmd+A then Cmd+C populates copy_req; Cmd+V sets want_paste.
+        on(mut s, .EditorKey { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } }, mut cmds)
+        on(mut s, .EditorKey { key: .Char { ch: 99u32 }, mods: ui.Mods { cmd: true } }, mut cmds)
+        assert s.copy_req is .Some(_)
+        on(mut s, .EditorKey { key: .Char { ch: 118u32 }, mods: ui.Mods { cmd: true } }, mut cmds)
+        assert s.want_paste
+
+        // Populate >16 lines so fractional scroll can advance top.
+        let many = ""
+        for i in 0..40u64 { many.push("line $i\n") }
+        s.tabs[0].diff_buffer.set_text(many)
+
+        // Slow trackpad scrolling accumulates fractions downwards.
+        on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.35 }, mut cmds)
+        on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.35 }, mut cmds)
+        on(mut s, .DiffScroll { dx: 0.0, dy_rows: 0.35 }, mut cmds)
+        assert s.tabs[0].diff_scroll.top >= 1 && s.tabs[0].diff_scroll.frac > 0.0
+    }
+}
+
+test "behaviour rules: local discard uses Snapshot+Undo; remote ops require confirmation; branch drop opens menu" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, ui.desktop.Host.Memory } {
+        let s = mock_app()
+        let cmds = ui.Cmds<Msg>.new()
+
+        // Local discard: NO confirmation modal, pushes Undo snapshot immediately.
+        on(mut s, .DiscardAll, mut cmds)
+        assert !(s.modal is .ConfirmRemote { .. })
+        assert s.tabs[0].undo.can_undo()
+
+        // Branch drag-and-drop: opens BranchDrop menu, never executes merge automatically.
+        on(mut s, .BranchDragStart { name: "feat/glow" }, mut cmds)
+        on(mut s, .BranchDropOn { target: "main" }, mut cmds)
+        assert s.modal is .BranchDrop { .. }
+
+        // Remote mutations: ALWAYS open ConfirmRemote.
+        on(mut s, .RequestForcePush, mut cmds)
+        assert s.modal is .ConfirmRemote { .. }
+        on(mut s, .RequestDeleteRemoteBranch { remote: "origin", branch: "feat/glow" }, mut cmds)
+        assert s.modal is .ConfirmRemote { .. }
+        on(mut s, .RequestMergePr { number: 1, title: "Dark theme", method: "merge" }, mut cmds)
+        assert s.modal is .ConfirmRemote { .. }
+
+        // AskPass clears secret immediately after submission.
+        s.modal = .AskPass { prompt: "Passphrase", retry: .Fetch }
+        on(mut s, .SetInputSecret { text: "super-secret" }, mut cmds)
+        on(mut s, .AskPassSubmit, mut cmds)
+        assert s.input_secret.is_empty()
+    }
+}
+
+test "EN/ES toggle, Command Palette, Rebase, Conflict Editor, and GitHub modals render headlessly" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, ui.desktop.Host.Memory } {
+        let scene = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let s = mock_app()
+        let cmds = ui.Cmds<Msg>.new()
+
+        on(mut s, .SetLocale { pref: .Es }, mut cmds)
+        assert s.locale == .Es
+        assert vein_core.tr(s.locale, .BtnBranch) == "Crear branch"
+
+        on(mut s, .OpenModal { modal: .CommandPalette }, mut cmds)
+        on(mut s, .SetPaletteQuery { text: "rebase" }, mut cmds)
+        let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+        on(mut s, .OpenModal { modal: .InteractiveRebase }, mut cmds)
+        on(mut s, .RebaseMoveDown { idx: 0 }, mut cmds)
+        assert s.tabs[0].rebase_items[0].oid == "c3"
+        on(mut s, .RebaseCycleAction { idx: 0 }, mut cmds)
+        let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+        on(mut s, .OpenModal { modal: .ConflictEditor }, mut cmds)
+        on(mut s, .ConflictChoose { hunk_id: 0, choice: .Ours }, mut cmds)
+        let _ = scene.step_outline_with(s, mut shell, text, draw)
+
+        on(mut s, .OpenGitHub { show_issues: true }, mut cmds)
+        let _ = scene.step_outline_with(s, mut shell, text, draw)
+        on(mut s, .OpenGitHub { show_issues: false }, mut cmds)
+        let _ = scene.step_outline_with(s, mut shell, text, draw)
+        assert s.tabs[0].prs.len() == 1
+    }
+}

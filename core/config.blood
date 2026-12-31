@@ -1,0 +1,194 @@
+/// Persisted application configuration: open tabs, recent repositories, locale,
+/// background fetch preference (10-min default on active tab only), and diff mode.
+namespace vein_core
+
+pub const DEFAULT_BG_FETCH_SECS: u64 = 600
+pub const MAX_RECENT_REPOS: u64 = 20
+
+@derive(Eq)
+pub struct AppConfig {
+    pub locale: Locale = .System,
+    pub diff_mode: DiffMode = .Unified,
+    pub bg_fetch_enabled: bool = true,
+    pub bg_fetch_interval_secs: u64 = DEFAULT_BG_FETCH_SECS,
+    pub tabs: Vec<RepoTab> = [],
+    pub active_tab: u64 = 0,
+    pub recent_repos: Vec<str> = [],
+}
+
+pub fn AppConfig.default() -> AppConfig {
+    AppConfig {}
+}
+
+/// Resolves the platform configuration file path (`config.json`).
+pub fn config_path() -> str needs { std.sys.Env } {
+    if std.os.target() is .MacOs {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        return std.path.join(home, "Library/Application Support/Vein/config.json")
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "vein/config.json")
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    std.path.join(home, ".config/vein/config.json")
+}
+
+priv fn tab_kind_str(k: TabKind) -> str {
+    match k {
+        .Repo => "repo"
+        .Submodule => "submodule"
+        .Worktree => "worktree"
+    }
+}
+
+priv fn tab_kind_from_str(s: str) -> TabKind {
+    if s == "submodule" { .Submodule }
+    else if s == "worktree" { .Worktree }
+    else { .Repo }
+}
+
+priv fn locale_str(l: Locale) -> str {
+    match l {
+        .System => "system"
+        .En => "en"
+        .Es => "es"
+    }
+}
+
+priv fn locale_from_str(s: str) -> Locale {
+    if s == "en" { .En }
+    else if s == "es" { .Es }
+    else { .System }
+}
+
+priv fn diff_mode_str(m: DiffMode) -> str {
+    match m {
+        .Unified => "unified"
+        .SideBySide => "side_by_side"
+    }
+}
+
+priv fn diff_mode_from_str(s: str) -> DiffMode {
+    if s == "side_by_side" { .SideBySide } else { .Unified }
+}
+
+/// Serializes `AppConfig` to JSON using `std.json.Writer`.
+pub fn encode_config(cfg: AppConfig) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("locale", locale_str(cfg.locale))
+    w.field_str("diff_mode", diff_mode_str(cfg.diff_mode))
+    w.field_bool("bg_fetch_enabled", cfg.bg_fetch_enabled)
+    w.field_u64("bg_fetch_interval_secs", cfg.bg_fetch_interval_secs)
+    w.field_u64("active_tab", cfg.active_tab)
+    w.key("tabs")
+    w.begin_array()
+    for t in cfg.tabs {
+        w.begin_object()
+        w.field_str("path", t.path)
+        w.field_str("title", t.title)
+        w.field_str("kind", tab_kind_str(t.kind))
+        w.end_object()
+    }
+    w.end_array()
+    w.key("recent_repos")
+    w.begin_array()
+    for r in cfg.recent_repos {
+        w.str(r)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Parses `AppConfig` from JSON bytes via `std.json.Cursor`.
+pub fn decode_config(src: [u8]) -> AppConfig fails { VeinError } {
+    let c = std.json.Cursor.new(src)
+    let cfg = AppConfig.default()
+    let loc_s = c.str_or("locale", "system") catch { std.json.Bad { .. } => fail .ParseFailed { detail: "invalid config locale" } }
+    cfg.locale = locale_from_str(loc_s)
+    let dm_s = c.str_or("diff_mode", "unified") catch { std.json.Bad { .. } => fail .ParseFailed { detail: "invalid config diff_mode" } }
+    cfg.diff_mode = diff_mode_from_str(dm_s)
+    if (c.opt_bool("bg_fetch_enabled") catch { std.json.Bad { .. } => .None }) is .Some(b) {
+        cfg.bg_fetch_enabled = b
+    }
+    let iv = c.u64_or("bg_fetch_interval_secs", DEFAULT_BG_FETCH_SECS) catch { std.json.Bad { .. } => DEFAULT_BG_FETCH_SECS }
+    cfg.bg_fetch_interval_secs = if iv >= 60 { iv } else { DEFAULT_BG_FETCH_SECS }
+    cfg.active_tab = c.u64_or("active_tab", 0) catch { std.json.Bad { .. } => 0 }
+    if (c.opt_field("tabs") catch { std.json.Bad { .. } => .None }) is .Some(tc0) {
+        let tc = tc0
+        while (tc.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(item) {
+            let p = item.str_or("path", "") catch { std.json.Bad { .. } => "" }
+            if !p.is_empty() {
+                let title = item.str_or("title", p) catch { std.json.Bad { .. } => p.clone() }
+                let ks = item.str_or("kind", "repo") catch { std.json.Bad { .. } => "repo" }
+                cfg.tabs.push(RepoTab { path: move p, title: move title, kind: tab_kind_from_str(ks) })
+            }
+        }
+    }
+    if (c.opt_field("recent_repos") catch { std.json.Bad { .. } => .None }) is .Some(rc0) {
+        let rc = rc0
+        while (rc.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(item) {
+            let p = item.as_str() catch { std.json.Bad { .. } => "" }
+            if !p.is_empty() {
+                cfg.recent_repos.push(move p)
+            }
+        }
+    }
+    if cfg.tabs.len() == 0 {
+        cfg.active_tab = 0
+    } else if cfg.active_tab >= cfg.tabs.len() {
+        cfg.active_tab = cfg.tabs.len() - 1
+    }
+    cfg
+}
+
+/// Inserts `path` at the front of `recent_repos`, deduplicating and capping length.
+pub fn record_recent_repo(mut cfg: AppConfig, path: str) {
+    let next: Vec<str> = [path.clone()]
+    for existing in cfg.recent_repos {
+        if existing != path && next.len() < MAX_RECENT_REPOS {
+            next.push(existing.clone())
+        }
+    }
+    cfg.recent_repos = move next
+}
+
+/// Ensures parent directories exist before writing `config.json`.
+priv fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i = file_path.len()
+    while i > 0 && file_path.byte(i - 1) != '/' { i -= 1 }
+    if i <= 1 { return }
+    let dir = file_path[0..(i - 1)]
+    let cur = ""
+    let pos: u64 = 0
+    if dir.byte(0) == '/' {
+        cur.push("/")
+        pos = 1
+    }
+    while pos < dir.len() {
+        let start = pos
+        while pos < dir.len() && dir.byte(pos) != '/' { pos += 1 }
+        if pos > start {
+            if cur.len() > 1 || (cur.len() == 1 && cur.byte(0) != '/') { cur.push("/") }
+            cur.push(dir[start..pos])
+            if !(std.sys.Fs.exists(cur)?) {
+                std.sys.Fs.create_dir(cur)?
+            }
+        }
+        pos += 1
+    }
+}
+
+pub fn load_config(path: str) -> AppConfig needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { _ => return AppConfig.default() }
+    if !exists { return AppConfig.default() }
+    let text = std.sys.Fs.read_text(path) catch { _ => return AppConfig.default() }
+    decode_config(text) catch { _ => AppConfig.default() }
+}
+
+pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { VeinError } {
+    ensure_parent_dir(path) catch { e => fail .IoFailed { detail: "${e.kind}: ${e.path}" } }
+    let json = encode_config(cfg)
+    std.sys.Fs.write_atomic(path, json) catch { e => fail .IoFailed { detail: "${e.kind}: ${e.path}" } }
+}

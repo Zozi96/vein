@@ -1,0 +1,16 @@
+namespace vein_core
+
+test "parse_conflict_markers handles standard and diff3 conflicts and renders resolution" {
+    let text = "top\n<<<<<<< HEAD\nours line\n||||||| base\nbase line\n=======\ntheirs line\n>>>>>>> feat\nbottom"
+    let cf = parse_conflict_markers("a.txt", text, "base", "ours", "theirs")
+    assert cf.hunks.len() == 1
+    assert cf.hunks[0].ours_text == "ours line\n"
+    assert cf.hunks[0].base_text == "base line\n"
+    assert cf.hunks[0].theirs_text == "theirs line\n"
+    assert !conflict_all_resolved(cf)
+
+    resolve_hunk(mut cf, 0, .BothOursFirst, "")
+    assert conflict_all_resolved(cf)
+    let out = render_resolved(cf)
+    assert out == "top\nours line\ntheirs line\nbottom"
+}

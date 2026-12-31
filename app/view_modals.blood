@@ -1,0 +1,326 @@
+/// Modals and overlays: Command Palette (Cmd/Ctrl+K with pkg/fuzzy), Branch drop menu,
+/// Interactive Rebase reorderable list, 3-Pane Conflict Editor, GitHub PRs & Issues panel,
+/// Remote Confirmation modal, Pull Strategy modal, AskPass modal, and Settings.
+namespace vein
+
+pub fn draw_modal_overlay(s: AppState, mut v: ui.View<Msg>) {
+    if s.modal is .None { return }
+    let backdrop_st = v.style(ui.Style { bg: .Some(rgba(0x0A0506u32, 0.72)), overlay: true, blocks_input: true })
+    let card_st = v.style(card_style(COLOR_SURFACE, COLOR_BORDER))
+
+    v.col("modal_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0), style: backdrop_st }) { mut v =>
+        v.col("modal_card", ui.Box { w: .Fixed { pt: 620.0 }, max_h: 560.0, gap: 10.0, pad: ui.Insets.all(18.0), style: card_st }) { mut v =>
+            match s.modal {
+                .None => {}
+                .CommandPalette => draw_palette_modal(s, mut v)
+                .OpenPath => draw_open_path_modal(s, mut v)
+                .CloneRepo => draw_clone_modal(s, mut v)
+                .CreateBranch => draw_simple_name_modal(s, vein_core.tr(s.locale, .BranchActionCreate), .CreateBranchSubmit, mut v)
+                .RenameBranch { old_name } => draw_simple_name_modal(s, vein_core.tr(s.locale, .BranchActionRename), .RenameBranchSubmit { old_name: old_name.clone() }, mut v)
+                .CreateTag => draw_create_tag_modal(s, mut v)
+                .BranchDrop { menu } => draw_branch_drop_modal(s, menu, mut v)
+                .ConfirmRemote { action } => draw_confirm_remote_modal(s, action, mut v)
+                .PullStrategy => draw_pull_strategy_modal(s, mut v)
+                .AskPass { prompt, .. } => draw_askpass_modal(s, prompt, mut v)
+                .InteractiveRebase => if !s.tabs.is_empty() { draw_rebase_modal(s, s.tabs[s.active_tab], mut v) }
+                .ConflictEditor => if !s.tabs.is_empty() { draw_conflict_modal(s, s.tabs[s.active_tab], mut v) }
+                .GitHubPanel => if !s.tabs.is_empty() { draw_github_modal(s, s.tabs[s.active_tab], mut v) }
+                .Settings => draw_settings_modal(s, mut v)
+                .AddWorktree => draw_add_worktree_modal(s, mut v)
+                .NewPr => draw_title_body_modal(s, vein_core.tr(s.locale, .PrCreate), .CreatePrSubmit, mut v)
+                .NewIssue => draw_title_body_modal(s, vein_core.tr(s.locale, .IssueCreate), .CreateIssueSubmit, mut v)
+                .IssueComment { number } => draw_body_only_modal(s, "${vein_core.tr(s.locale, .IssueComment)} #$number", .IssueCommentSubmit { number }, mut v)
+                .PrLineComment { number, path, line } => draw_body_only_modal(s, "${vein_core.tr(s.locale, .PrReviewLine)} $path:$line", .PrLineReviewSubmit { number, path: path.clone(), line }, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_modal_footer(loc: vein_core.Locale, ok_label: str, move ok_msg: Msg, mut v: ui.View<Msg>) {
+    let sec_btn = v.style(btn_secondary_style())
+    let pri_btn = v.style(btn_primary_style())
+    v.row("m_footer", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+        v.button_styled("m_cancel", vein_core.tr(loc, .BtnCancel), sec_btn, .CloseModal)
+        v.button_styled("m_ok", ok_label, pri_btn, move ok_msg)
+    }
+}
+
+priv fn draw_palette_modal(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let row_st = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), hover_bg: .Some(rgb(COLOR_HOVER)), color: .Some(rgb(COLOR_TEXT)), radius: 4.0, pad: ui.Insets.xy(10.0, 6.0), font: font_sans(12.0) })
+    let dim_st = v.style(ui.Style { color: .Some(rgb(COLOR_DIM)), font: font_mono(11.0) })
+    v.field("pal_input", vein_core.tr(loc, .PalettePlaceholder), s.palette_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetPaletteQuery { text: move t } }
+    let matches = vein_core.filter_commands(loc, s.palette_query)
+    v.scroll("pal_list", ui.Box { w: .Fill, max_h: 340.0, gap: 3.0 }) { mut v =>
+        for i in 0..std.num.min(matches.len(), 18) {
+            let cmd = matches[i]
+            v.row_at("pc", i, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
+                v.button_styled("run", cmd.title, row_st, .RunCommand { id: cmd.id })
+                if !cmd.shortcut.is_empty() { v.text("sc", cmd.shortcut, dim_st) }
+            }
+        }
+    }
+    draw_modal_footer(loc, vein_core.tr(loc, .BtnClose), .CloseModal, mut v)
+}
+
+priv fn draw_open_path_modal(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    v.text("op_h", vein_core.tr(loc, .OpenRepo), h_st)
+    v.field("op_in", vein_core.tr(loc, .PathPlaceholder), s.input_path, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputPath { text: move t } }
+    draw_modal_footer(loc, vein_core.tr(loc, .OpenRepo), .OpenPathSubmit, mut v)
+}
+
+priv fn draw_clone_modal(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    v.text("cl_h", vein_core.tr(loc, .CloneRepo), h_st)
+    v.field("cl_url", "https://github.com/owner/repo.git", s.input_url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputUrl { text: move t } }
+    v.field("cl_dst", vein_core.tr(loc, .PathPlaceholder), s.input_path, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputPath { text: move t } }
+    draw_modal_footer(loc, vein_core.tr(loc, .CloneRepo), .CloneSubmit, mut v)
+}
+
+priv fn draw_simple_name_modal(s: AppState, title: str, move submit: Msg, mut v: ui.View<Msg>) {
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    v.text("nm_h", title, h_st)
+    v.field("nm_in", title, s.input_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputName { text: move t } }
+    draw_modal_footer(s.locale, vein_core.tr(s.locale, .BtnConfirm), move submit, mut v)
+}
+
+priv fn draw_create_tag_modal(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    v.text("tg_h", vein_core.tr(loc, .BtnTag), h_st)
+    v.field("tg_name", "v1.0.0", s.input_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputName { text: move t } }
+    v.field("tg_msg", "Tag message (optional)", s.input_body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputBody { text: move t } }
+    draw_modal_footer(loc, vein_core.tr(loc, .BtnTag), .CreateTagSubmit, mut v)
+}
+
+priv fn draw_branch_drop_modal(s: AppState, menu: BranchDropMenu, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    let sub_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(12.0) })
+    let sec_btn = v.style(btn_secondary_style())
+    v.text("bd_h", vein_core.tr(loc, .BranchDropTitle), h_st)
+    v.text("bd_sub", "${menu.source_branch} → ${menu.target_branch}", sub_st)
+    v.button_styled("bd_merge", "${vein_core.tr(loc, .BranchActionMerge)} ${menu.source_branch}", sec_btn, .MergeBranch { branch: menu.source_branch.clone() })
+    v.button_styled("bd_rebase", "${vein_core.tr(loc, .BranchActionRebaseOnto)} ${menu.target_branch}", sec_btn, .StartInteractiveRebase { onto: menu.target_branch.clone() })
+    v.button_styled("bd_chk", "${vein_core.tr(loc, .BranchActionCheckout)} ${menu.source_branch}", sec_btn, .CheckoutBranch { name: menu.source_branch.clone() })
+    draw_modal_footer(loc, vein_core.tr(loc, .BtnClose), .CloseModal, mut v)
+}
+
+priv fn draw_confirm_remote_modal(s: AppState, action: vein_core.ConfirmAction, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_REMOVED)), font: font_sans(15.0) })
+    let body_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(13.0) })
+    v.text("cf_h", vein_core.tr(loc, .ConfirmRemoteTitle), h_st)
+    let desc = match action {
+        .ForcePushWithLease { remote, branch } => "${vein_core.tr(loc, .ConfirmForcePushBody)} ($remote/$branch)"
+        .DeleteRemoteBranch { remote, branch } => "${vein_core.tr(loc, .ConfirmDeleteRemoteBody)} ($remote/$branch)"
+        .MergePullRequest { number, title, method } => "${vein_core.tr(loc, .ConfirmMergePrBody)} (#$number $title — $method)"
+    }
+    v.text("cf_b", desc, body_st)
+    draw_modal_footer(loc, vein_core.tr(loc, .BtnConfirm), .ConfirmExecute, mut v)
+}
+
+priv fn draw_pull_strategy_modal(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    let sub_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(12.0) })
+    let sec_btn = v.style(btn_secondary_style())
+    let pri_btn = v.style(btn_primary_style())
+    v.text("ps_h", vein_core.tr(loc, .PullStrategyTitle), h_st)
+    v.text("ps_b", vein_core.tr(loc, .PullStrategyBody), sub_st)
+    let rem_label = if s.pull_remember { "[x] ${vein_core.tr(loc, .PullRememberRepo)}" } else { "[ ] ${vein_core.tr(loc, .PullRememberRepo)}" }
+    v.button_styled("ps_rem", rem_label, sec_btn, .TogglePullRemember)
+    v.row("ps_btns", ui.Box { gap: 8.0 }) { mut v =>
+        v.button_styled("ps_m", vein_core.tr(loc, .PullOptionMerge), pri_btn, .PullExecute { strategy: .Merge })
+        v.button_styled("ps_r", vein_core.tr(loc, .PullOptionRebase), sec_btn, .PullExecute { strategy: .Rebase })
+        v.button_styled("ps_c", vein_core.tr(loc, .BtnCancel), sec_btn, .CloseModal)
+    }
+}
+
+priv fn draw_askpass_modal(s: AppState, prompt: str, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    let sub_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(12.0) })
+    v.text("ap_h", vein_core.tr(loc, .AskPassTitle), h_st)
+    v.text("ap_b", vein_core.tr(loc, .AskPassBody), sub_st)
+    v.text("ap_p", prompt, sub_st)
+    v.field("ap_in", vein_core.tr(loc, .AskPassPlaceholder), s.input_secret, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputSecret { text: move t } }
+    draw_modal_footer(loc, vein_core.tr(loc, .AskPassSubmit), .AskPassSubmit, mut v)
+}
+
+priv fn draw_rebase_modal(s: AppState, tab: RepoTabState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    let row_st = v.style(card_style(COLOR_ELEVATED, COLOR_BORDER))
+    let sec_btn = v.style(btn_secondary_style())
+    let pri_btn = v.style(btn_primary_style())
+    let mono_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_mono(11.0) })
+    v.text("rb_h", "${vein_core.tr(loc, .RebaseTitle)} — onto ${tab.rebase_onto}", h_st)
+    v.scroll("rb_list", ui.Box { w: .Fill, max_h: 320.0, gap: 4.0 }) { mut v =>
+        for i in 0..tab.rebase_items.len() {
+            let item = tab.rebase_items[i]
+            let act_w = vein_core.rebase_action_word(item.action)
+            v.row_at("rbi", i, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0, pad: ui.Insets.xy(8.0, 5.0), style: row_st }) { mut v =>
+                v.row("rb_l", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.button_styled("act", act_w, pri_btn, .RebaseCycleAction { idx: i })
+                    v.text("sha", item.short_oid, mono_st)
+                    v.text("subj", item.subject, h_st)
+                }
+                v.row("rb_r", ui.Box { gap: 4.0 }) { mut v =>
+                    v.button_styled("up", "↑", sec_btn, .RebaseMoveUp { idx: i })
+                    v.button_styled("dn", "↓", sec_btn, .RebaseMoveDown { idx: i })
+                }
+            }
+        }
+    }
+    if tab.pending.rebasing {
+        v.row("rb_ctrl", ui.Box { gap: 6.0 }) { mut v =>
+            v.button_styled("rb_cont", vein_core.tr(loc, .BtnContinue), pri_btn, .RebaseContinue)
+            v.button_styled("rb_skip", vein_core.tr(loc, .BtnSkip), sec_btn, .RebaseSkip)
+            v.button_styled("rb_abort", vein_core.tr(loc, .BtnAbort), sec_btn, .RebaseAbort)
+        }
+    }
+    draw_modal_footer(loc, vein_core.tr(loc, .RebaseStart), .RebaseExecute, mut v)
+}
+
+priv fn draw_conflict_modal(s: AppState, tab: RepoTabState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    let sub_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(11.0) })
+    let pane_st = v.style(card_style(COLOR_BG, COLOR_BORDER))
+    let mono_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_mono(11.0) })
+    let sec_btn = v.style(btn_secondary_style())
+
+    v.text("ce_h", vein_core.tr(loc, .ConflictTitle), h_st)
+    match tab.active_conflict {
+        .None => v.text("ce_none", vein_core.tr(loc, .NoFileSelected), sub_st)
+        .Some(cf) => {
+            v.text("ce_file", cf.path, sub_st)
+            v.row("ce_panes", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.col("ce_ours", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(6.0), style: pane_st }) { mut v =>
+                    v.text("oh", vein_core.tr(loc, .ConflictOurs), h_st)
+                    for i in 0..cf.hunks.len() {
+                        let hk = cf.hunks[i]
+                        v.text("ot_$i", hk.ours_text, mono_st)
+                        v.button_styled("uo_$i", vein_core.tr(loc, .ConflictUseOurs), sec_btn, .ConflictChoose { hunk_id: hk.id, choice: .Ours })
+                    }
+                }
+                v.col("ce_theirs", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(6.0), style: pane_st }) { mut v =>
+                    v.text("th", vein_core.tr(loc, .ConflictTheirs), h_st)
+                    for i in 0..cf.hunks.len() {
+                        let hk = cf.hunks[i]
+                        v.text("tt_$i", hk.theirs_text, mono_st)
+                        v.button_styled("ut_$i", vein_core.tr(loc, .ConflictUseTheirs), sec_btn, .ConflictChoose { hunk_id: hk.id, choice: .Theirs })
+                    }
+                }
+                v.col("ce_res", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(6.0), style: pane_st }) { mut v =>
+                    v.text("rh", vein_core.tr(loc, .ConflictResult), h_st)
+                    v.text("rt", vein_core.render_resolved(cf), mono_st)
+                    for i in 0..cf.hunks.len() {
+                        let hk = cf.hunks[i]
+                        v.button_styled("ub_$i", vein_core.tr(loc, .ConflictUseBoth), sec_btn, .ConflictChoose { hunk_id: hk.id, choice: .BothOursFirst })
+                    }
+                }
+            }
+        }
+    }
+    draw_modal_footer(loc, vein_core.tr(loc, .ConflictMarkResolved), .ConflictSaveResolved, mut v)
+}
+
+priv fn draw_github_modal(s: AppState, tab: RepoTabState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    let sub_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(12.0) })
+    let pri_btn = v.style(btn_primary_style())
+    let sec_btn = v.style(btn_secondary_style())
+
+    v.text("gh_h", vein_core.tr(loc, .GitHubTitle), h_st)
+    if tab.gh_status == .NotInstalled {
+        v.text("gh_na", vein_core.tr(loc, .GitHubUnavailable), sub_st)
+    } else if tab.gh_status == .NotAuthenticated {
+        v.text("gh_noauth", vein_core.tr(loc, .GitHubNotAuth), sub_st)
+    }
+    v.row("gh_tabs", ui.Box { gap: 6.0 }) { mut v =>
+        v.button_styled("gt_pr", "${vein_core.tr(loc, .GitHubPullRequests)} (${tab.prs.len()})", if !tab.gh_show_issues { pri_btn } else { sec_btn }, .OpenGitHub { show_issues: false })
+        v.button_styled("gt_is", "${vein_core.tr(loc, .GitHubIssues)} (${tab.issues.len()})", if tab.gh_show_issues { pri_btn } else { sec_btn }, .OpenGitHub { show_issues: true })
+        v.button_styled("gt_npr", vein_core.tr(loc, .PrCreate), sec_btn, .OpenModal { modal: .NewPr })
+        v.button_styled("gt_nis", vein_core.tr(loc, .IssueCreate), sec_btn, .OpenModal { modal: .NewIssue })
+    }
+    v.scroll("gh_body", ui.Box { w: .Fill, max_h: 320.0, gap: 6.0 }) { mut v =>
+        if !tab.gh_show_issues {
+            for i in 0..tab.prs.len() {
+                let pr = tab.prs[i]
+                v.row_at("pr", i, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                    v.text("t", "#${pr.number} ${pr.title} (${pr.author})", h_st)
+                    v.row("a", ui.Box { gap: 4.0 }) { mut v =>
+                        v.button_styled("chk", vein_core.tr(loc, .PrCheckout), sec_btn, .CheckoutPr { number: pr.number })
+                        v.button_styled("app", vein_core.tr(loc, .PrApprove), sec_btn, .ApprovePr { number: pr.number })
+                        v.button_styled("mrg", vein_core.tr(loc, .PrMerge), pri_btn, .RequestMergePr { number: pr.number, title: pr.title.clone(), method: "merge" })
+                    }
+                }
+            }
+        } else {
+            for i in 0..tab.issues.len() {
+                let iss = tab.issues[i]
+                v.row_at("is", i, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                    v.text("t", "#${iss.number} ${iss.title} (${iss.author})", h_st)
+                    v.row("a", ui.Box { gap: 4.0 }) { mut v =>
+                        v.button_styled("cm", vein_core.tr(loc, .IssueComment), sec_btn, .OpenModal { modal: .IssueComment { number: iss.number } })
+                        v.button_styled("br", vein_core.tr(loc, .IssueBranchFrom), pri_btn, .BranchFromIssue { number: iss.number, title: iss.title.clone() })
+                    }
+                }
+            }
+        }
+    }
+    draw_modal_footer(loc, vein_core.tr(loc, .BtnClose), .CloseModal, mut v)
+}
+
+priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    let sub_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(12.0) })
+    let pri_btn = v.style(btn_primary_style())
+    let sec_btn = v.style(btn_secondary_style())
+    v.text("st_h", vein_core.tr(loc, .SettingsTitle), h_st)
+    v.text("st_lang", vein_core.tr(loc, .SettingsLanguage), sub_st)
+    v.row("st_lang_btns", ui.Box { gap: 6.0 }) { mut v =>
+        v.button_styled("lg_sys", vein_core.tr(loc, .SettingsLangSystem), if s.config.locale == .System { pri_btn } else { sec_btn }, .SetLocale { pref: .System })
+        v.button_styled("lg_en", vein_core.tr(loc, .SettingsLangEn), if s.config.locale == .En { pri_btn } else { sec_btn }, .SetLocale { pref: .En })
+        v.button_styled("lg_es", vein_core.tr(loc, .SettingsLangEs), if s.config.locale == .Es { pri_btn } else { sec_btn }, .SetLocale { pref: .Es })
+    }
+    v.text("st_dm", vein_core.tr(loc, .SettingsDiffMode), sub_st)
+    v.row("st_dm_btns", ui.Box { gap: 6.0 }) { mut v =>
+        v.button_styled("dm_u", vein_core.tr(loc, .BtnUnified), if s.config.diff_mode == .Unified { pri_btn } else { sec_btn }, .SetDiffMode { mode: .Unified })
+        v.button_styled("dm_s", vein_core.tr(loc, .BtnSideBySide), if s.config.diff_mode == .SideBySide { pri_btn } else { sec_btn }, .SetDiffMode { mode: .SideBySide })
+    }
+    let bg_lbl = if s.config.bg_fetch_enabled { "[x] ${vein_core.tr(loc, .SettingsBgFetch)}" } else { "[ ] ${vein_core.tr(loc, .SettingsBgFetch)}" }
+    v.button_styled("st_bg", bg_lbl, sec_btn, .ToggleBgFetch)
+    draw_modal_footer(loc, vein_core.tr(loc, .BtnClose), .CloseModal, mut v)
+}
+
+priv fn draw_add_worktree_modal(s: AppState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    v.text("wt_h", vein_core.tr(loc, .WorktreeAdd), h_st)
+    v.field("wt_p", vein_core.tr(loc, .PathPlaceholder), s.input_path, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputPath { text: move t } }
+    v.field("wt_b", "branch-name", s.input_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputName { text: move t } }
+    draw_modal_footer(loc, vein_core.tr(loc, .WorktreeAdd), .AddWorktreeSubmit, mut v)
+}
+
+priv fn draw_title_body_modal(s: AppState, title: str, move submit: Msg, mut v: ui.View<Msg>) {
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    v.text("tb_h", title, h_st)
+    v.field("tb_t", "Title", s.input_title, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 } }) { move t => .SetInputTitle { text: move t } }
+    v.field("tb_b", "Body", s.input_body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 64.0 } }) { move t => .SetInputBody { text: move t } }
+    draw_modal_footer(s.locale, vein_core.tr(s.locale, .BtnConfirm), move submit, mut v)
+}
+
+priv fn draw_body_only_modal(s: AppState, title: str, move submit: Msg, mut v: ui.View<Msg>) {
+    let h_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(15.0) })
+    v.text("bo_h", title, h_st)
+    v.field("bo_b", "Comment", s.input_body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 64.0 } }) { move t => .SetInputBody { text: move t } }
+    draw_modal_footer(s.locale, vein_core.tr(s.locale, .BtnConfirm), move submit, mut v)
+}

@@ -1,0 +1,22 @@
+namespace vein_core
+
+test "resolve_locale respects system language and explicit overrides" {
+    assert resolve_locale(.System, "es_MX.UTF-8") == .Es
+    assert resolve_locale(.System, "es") == .Es
+    assert resolve_locale(.System, "en_US.UTF-8") == .En
+    assert resolve_locale(.System, "fr_FR.UTF-8") == .En
+    assert resolve_locale(.Es, "en_US.UTF-8") == .Es
+    assert resolve_locale(.En, "es_ES.UTF-8") == .En
+}
+
+test "Spanish translations keep Git objects and commands in English" {
+    assert tr(.Es, .BtnBranch) == "Crear branch"
+    assert tr(.Es, .BtnCommit) == "Hacer commit"
+    assert tr(.Es, .BranchActionMerge) == "Merge branch"
+    assert tr(.Es, .BtnForcePush) == "Force push (with lease)"
+    assert tr(.Es, .BtnStageLines) == "Stage líneas"
+    assert tr(.Es, .SectionPendingChanges) == "Pending Changes"
+    assert tr(.Es, .PaneGraph) == "Graph"
+    assert tr(.En, .BtnBranch) == "Create branch"
+    assert tr(.En, .BtnCommit) == "Commit"
+}

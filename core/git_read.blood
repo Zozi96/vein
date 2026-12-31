@@ -1,0 +1,413 @@
+/// Read-only system `git` operations: open, clone, log, refs, status, diff, blame.
+namespace vein_core
+
+/// Extracts the last path component for tab titles.
+pub fn repo_display_name(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return path.clone() }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    path[start..end].clone()
+}
+
+/// Validates Git >= 2.43 and returns the canonical top-level repository path.
+pub fn open_repo(path: str) -> str needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let _ = check_git_version()?
+    let out = run_git(path, ["rev-parse", "--show-toplevel"]) catch { e =>
+        match e {
+            .GitTooOld { .. } => fail e
+            .GitNotFound => fail e
+            _ => fail .NotARepo { path: path.clone() }
+        }
+    }
+    out.stdout.trim().clone()
+}
+
+/// Clones `url` into `dest` (validating Git >= 2.43 first).
+pub fn clone_repo(url: str, dest: str, secret: Option<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    let _ = check_git_version()?
+    let _ = run_git_askpass("", ["clone", url.clone(), dest.clone()], secret)?
+    open_repo(dest)?
+}
+
+priv fn split_on_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() { return out }
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+priv fn parse_i64_str(s: str) -> i64 {
+    let t = s.trim()
+    let neg = false
+    let i: u64 = 0
+    if t.len() > 0 && t.byte(0) == '-' {
+        neg = true
+        i = 1
+    }
+    let val: i64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' {
+            val = val * 10 + (c - '0').to_i64()
+            i += 1
+        } else {
+            break
+        }
+    }
+    if neg { -val } else { val }
+}
+
+priv fn parse_ref_decorations(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = raw.trim()
+    if t.is_empty() { return out }
+    let parts = t.split(",")
+    for p in parts {
+        let item = p.trim()
+        if !item.is_empty() {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Parses `git log --format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ad%x1f%D%x1f%s%x1f%b%x1e`.
+pub fn parse_log_output(raw: str) -> Vec<Commit> {
+    let commits: Vec<Commit> = []
+    let records = split_on_byte(raw, 0x1Eu8)
+    for rec in records {
+        let clean = rec.trim()
+        if clean.is_empty() { continue }
+        let fields = split_on_byte(rec, 0x1Fu8)
+        if fields.len() < 9 { continue }
+        let oid = fields[0].trim().clone()
+        if oid.is_empty() { continue }
+        let short_oid = fields[1].trim().clone()
+        let parents_raw = fields[2].trim()
+        let parents: Vec<str> = []
+        if !parents_raw.is_empty() {
+            for p in parents_raw.split(" ") {
+                let pt = p.trim()
+                if !pt.is_empty() { parents.push(pt.clone()) }
+            }
+        }
+        let author = fields[3].clone()
+        let author_email = fields[4].clone()
+        let timestamp = parse_i64_str(fields[5])
+        let date_short = fields[6].trim().clone()
+        let refs = parse_ref_decorations(fields[7])
+        let subject = fields[8].clone()
+        let body = if fields.len() >= 10 { fields[9].trim().clone() } else { "" }
+        commits.push(Commit { oid, short_oid, parents, subject, body, author, author_email, timestamp, date_short, refs })
+    }
+    commits
+}
+
+/// Reads topologically ordered commit history for the Graph.
+pub fn log_commits(repo: str, limit: u64, skip: u64) -> Vec<Commit> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let fmt = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ad%x1f%D%x1f%s%x1f%b%x1e"
+    let args: Vec<str> = ["log", "--all", "--topo-order", "--date=short", "-n", "$limit", "--skip=$skip", fmt]
+    let out = run_git(repo, args) catch { e =>
+        match e {
+            .GitFailed { stderr, .. } => {
+                // Empty repo with no commits yet returns exit 128 ("does not have any commits yet").
+                if stderr.contains("does not have any commits yet") || stderr.contains("bad default revision") {
+                    return []
+                }
+                fail e
+            }
+            _ => fail e
+        }
+    }
+    parse_log_output(out.stdout)
+}
+
+priv fn parse_track_counts(track: str) -> (u64, u64) {
+    let ahead: u64 = 0
+    let behind: u64 = 0
+    if track.is_empty() { return (0, 0) }
+    if (try track.find("ahead ")).ok() is .Some(pos) {
+        let rest = track[(pos + 6)..track.len()]
+        ahead = parse_u64_lead_read(rest)
+    }
+    if (try track.find("behind ")).ok() is .Some(pos) {
+        let rest = track[(pos + 7)..track.len()]
+        behind = parse_u64_lead_read(rest)
+    }
+    (ahead, behind)
+}
+
+priv fn parse_u64_lead_read(s: str) -> u64 {
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            val = val * 10 + (c - '0').to_u64()
+        } else {
+            break
+        }
+    }
+    val
+}
+
+/// Lists all local and remote Branches with upstream and ahead/behind counts.
+pub fn list_branches(repo: str) -> Vec<Branch> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let fmt = "--format=%(HEAD)%1f%(refname)%1f%(refname:short)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track)"
+    let out = run_git(repo, ["for-each-ref", fmt, "refs/heads", "refs/remotes"])?
+    let branches: Vec<Branch> = []
+    let lines = split_on_byte(out.stdout, '\n')
+    for line in lines {
+        if line.trim().is_empty() { continue }
+        let parts = split_on_byte(line, 0x1Fu8)
+        if parts.len() < 6 { continue }
+        let is_head = parts[0].trim() == "*"
+        let full_ref = parts[1].clone()
+        let name = parts[2].clone()
+        if name.ends_with("/HEAD") { continue }
+        let target_oid = parts[3].trim().clone()
+        let is_remote = full_ref.starts_with("refs/remotes/")
+        let upstream = parts[4].clone()
+        let (ahead, behind) = parse_track_counts(parts[5])
+        branches.push(Branch { name, full_ref, target_oid, is_remote, is_head, upstream, ahead, behind })
+    }
+    branches
+}
+
+pub fn list_tags(repo: str) -> Vec<Tag> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_git(repo, ["for-each-ref", "--format=%(refname:short)%1f%(objectname)", "refs/tags"])?
+    let tags: Vec<Tag> = []
+    for line in split_on_byte(out.stdout, '\n') {
+        if line.trim().is_empty() { continue }
+        let parts = split_on_byte(line, 0x1Fu8)
+        if parts.len() >= 2 {
+            tags.push(Tag { name: parts[0].clone(), target_oid: parts[1].trim().clone() })
+        }
+    }
+    tags
+}
+
+pub fn list_remotes(repo: str) -> Vec<Remote> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_git(repo, ["remote", "-v"])?
+    let remotes: Vec<Remote> = []
+    for line in split_on_byte(out.stdout, '\n') {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let tab = (try t.find("\t")).ok()
+        if tab is .Some(pos) {
+            let name = t[0..pos].trim().clone()
+            let rest = t[(pos + 1)..t.len()].trim()
+            let sp = (try rest.find(" ")).ok()
+            let url = if sp is .Some(p) { rest[0..p].clone() } else { rest.clone() }
+            let is_push = rest.contains("(push)")
+            let found = false
+            for i in 0..remotes.len() {
+                if remotes[i].name == name {
+                    if is_push { remotes[i].push_url = url.clone() } else { remotes[i].fetch_url = url.clone() }
+                    found = true
+                }
+            }
+            if !found {
+                let r = Remote { name, fetch_url: if is_push { "" } else { url.clone() }, push_url: if is_push { url.clone() } else { "" } }
+                remotes.push(move r)
+            }
+        }
+    }
+    remotes
+}
+
+priv fn kind_from_xy(c: u8) -> FileStatusKind {
+    match c {
+        'A' => .Added
+        'D' => .Deleted
+        'R' => .Renamed
+        'C' => .Copied
+        'T' => .TypeChanged
+        'U' => .Conflicted
+        _ => .Modified
+    }
+}
+
+/// Parses `git status --porcelain=v2 --branch -z` into `PendingChanges`.
+pub fn parse_status_v2_z(raw: str) -> PendingChanges {
+    let pc = PendingChanges {}
+    let tokens = split_on_byte(raw, 0u8)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        i += 1
+        if tok.is_empty() { continue }
+        if tok.starts_with("# branch.oid ") {
+            let v = tok[13..tok.len()].trim()
+            if v != "(initial)" { pc.head_oid = v.clone() }
+        } else if tok.starts_with("# branch.head ") {
+            let v = tok[14..tok.len()].trim()
+            if v == "(detached)" {
+                pc.detached = true
+                pc.branch_name = "HEAD"
+            } else {
+                pc.branch_name = v.clone()
+            }
+        } else if tok.starts_with("# branch.upstream ") {
+            pc.upstream = tok[18..tok.len()].trim().clone()
+        } else if tok.starts_with("# branch.ab ") {
+            let sub = tok[12..tok.len()].clone()
+            let parts = sub.split(" ")
+            if parts.len() >= 2 {
+                if parts[0].starts_with("+") { pc.ahead = parse_u64_lead_read(parts[0][1..parts[0].len()]) }
+                if parts[1].starts_with("-") { pc.behind = parse_u64_lead_read(parts[1][1..parts[1].len()]) }
+            }
+        } else if tok.starts_with("1 ") {
+            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            let parts = tok.split(" ")
+            if parts.len() >= 9 {
+                let xy = parts[1]
+                let x = if xy.len() > 0 { xy.byte(0) } else { '.' }
+                let y = if xy.len() > 1 { xy.byte(1) } else { '.' }
+                let path = tok_after_spaces(tok, 8)
+                let staged = x != '.'
+                let unstaged = y != '.'
+                let k = if staged { kind_from_xy(x) } else { kind_from_xy(y) }
+                pc.files.push(FileChange { path, staged, unstaged, kind: k })
+            }
+        } else if tok.starts_with("2 ") {
+            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>
+            let parts = tok.split(" ")
+            if parts.len() >= 10 {
+                let xy = parts[1]
+                let x = if xy.len() > 0 { xy.byte(0) } else { '.' }
+                let y = if xy.len() > 1 { xy.byte(1) } else { '.' }
+                let path = tok_after_spaces(tok, 9)
+                let old_path = if i < tokens.len() { let o = tokens[i].clone(); i += 1; o } else { "" }
+                pc.files.push(FileChange { path, old_path, staged: x != '.', unstaged: y != '.', kind: .Renamed })
+            }
+        } else if tok.starts_with("u ") {
+            // Unmerged / conflicted entry
+            let path = tok_after_spaces(tok, 10)
+            pc.files.push(FileChange { path, staged: false, unstaged: true, kind: .Conflicted })
+        } else if tok.starts_with("? ") {
+            let path = tok[2..tok.len()].clone()
+            pc.files.push(FileChange { path, staged: false, unstaged: true, kind: .Untracked })
+        }
+    }
+    pc
+}
+
+priv fn tok_after_spaces(s: str, skip_spaces: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == ' ' {
+            seen += 1
+            if seen == skip_spaces {
+                return s[(i + 1)..s.len()].clone()
+            }
+        }
+    }
+    s.clone()
+}
+
+/// Reads working folder and index Pending Changes plus repo operation state flags.
+pub fn git_status(repo: str) -> PendingChanges needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    let out = run_git(repo, ["status", "--porcelain=v2", "--branch", "-z"])?
+    let pc = parse_status_v2_z(out.stdout)
+    let gd = git_dir_of(repo) catch { _ => "" }
+    if !gd.is_empty() {
+        pc.merging = (std.sys.Fs.exists(std.path.join(gd, "MERGE_HEAD")) catch { _ => false })
+        pc.rebasing = (std.sys.Fs.exists(std.path.join(gd, "rebase-merge")) catch { _ => false })
+            || (std.sys.Fs.exists(std.path.join(gd, "rebase-apply")) catch { _ => false })
+        pc.cherry_picking = (std.sys.Fs.exists(std.path.join(gd, "CHERRY_PICK_HEAD")) catch { _ => false })
+        pc.reverting = (std.sys.Fs.exists(std.path.join(gd, "REVERT_HEAD")) catch { _ => false })
+    }
+    pc
+}
+
+/// Returns parsed diffs for a single commit.
+pub fn commit_diff(repo: str, oid: str) -> Vec<FileDiff> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let out = run_git(repo, ["show", "--format=", "--patch", "--find-renames", oid.clone()])?
+    parse_unified_diff(out.stdout)
+}
+
+/// Returns parsed diff for a working-folder or staged file (also previews untracked files).
+pub fn working_diff(repo: str, path: str, staged: bool, untracked: bool) -> Vec<FileDiff> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    if untracked {
+        let full = std.path.join(repo, path)
+        let text = std.sys.Fs.read_text(full) catch { _ => return [FileDiff { old_path: "", new_path: path.clone(), is_binary: true, is_new: true }] }
+        let lines = split_on_byte(text, '\n')
+        let h = Hunk { header: "@@ -0,0 +1,${lines.len()} @@", old_start: 0, old_count: 0, new_start: 1, new_count: lines.len() }
+        for i in 0..lines.len() {
+            h.lines.push(DiffLine { kind: .Add, old_line: .None, new_line: .Some(i + 1), text: lines[i].clone() })
+        }
+        return [FileDiff { old_path: "", new_path: path.clone(), is_new: true, hunks: [move h] }]
+    }
+    let args: Vec<str> = if staged { ["diff", "--cached", "--", path.clone()] } else { ["diff", "--", path.clone()] }
+    let out = run_git(repo, args)?
+    parse_unified_diff(out.stdout)
+}
+
+/// Parses `git blame --porcelain` output into `BlameLine` entries.
+pub fn parse_blame_porcelain(raw: str) -> Vec<BlameLine> {
+    let out: Vec<BlameLine> = []
+    let lines = split_on_byte(raw, '\n')
+    let cur_oid = ""
+    let cur_author = ""
+    let cur_line: u64 = 0
+    let cur_ts: i64 = 0
+    let authors: Map<str, str> = Map.new()
+
+    for line in lines {
+        if line.starts_with("\t") {
+            let short_oid = if cur_oid.len() > 7 { cur_oid[0..7].clone() } else { cur_oid.clone() }
+            let auth = if cur_author.is_empty() {
+                authors.get_cloned(cur_oid) ?? ""
+            } else {
+                cur_author.clone()
+            }
+            out.push(BlameLine {
+                line_no: cur_line,
+                oid: cur_oid.clone(),
+                short_oid,
+                author: auth,
+                date_short: if cur_ts > 0 { "$cur_ts" } else { "" },
+                text: line[1..line.len()].clone(),
+            })
+        } else if line.starts_with("author ") {
+            cur_author = line[7..line.len()].clone()
+            if !cur_oid.is_empty() {
+                authors.insert(cur_oid.clone(), cur_author.clone())
+            }
+        } else if line.starts_with("author-time ") {
+            cur_ts = parse_i64_str(line[12..line.len()])
+        } else if line.len() >= 40 {
+            let parts = line.split(" ")
+            if parts.len() >= 3 && parts[0].len() == 40 {
+                cur_oid = parts[0].clone()
+                cur_line = parse_u64_lead_read(parts[2])
+                cur_author = authors.get_cloned(cur_oid) ?? ""
+            }
+        }
+    }
+    out
+}
+
+pub fn git_blame(repo: str, path: str, rev: str) -> Vec<BlameLine> needs { std.sys.Process, std.sys.Env } fails { VeinError } {
+    let args: Vec<str> = ["blame", "--porcelain"]
+    if !rev.is_empty() { args.push(rev.clone()) }
+    args.push("--")
+    args.push(path.clone())
+    let out = run_git(repo, args)?
+    parse_blame_porcelain(out.stdout)
+}
+
+/// Returns current HEAD full OID, or empty string for an unborn branch.
+pub fn head_oid(repo: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let out = run_git(repo, ["rev-parse", "HEAD"]) catch { _ => return "" }
+    out.stdout.trim().clone()
+}

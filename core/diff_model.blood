@@ -1,0 +1,355 @@
+/// Unified diff parser, side-by-side projector (preserving line back-references),
+/// and minimal patch builder for hunk & line staging/unstaging in both modes.
+namespace vein_core
+
+priv fn split_lines_keep_content(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\n' {
+            let end = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(s[start..end].clone())
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+priv fn parse_u64_prefix(s: str) -> (u64, u64) {
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            val = val * 10 + (c - '0').to_u64()
+            i += 1
+        } else {
+            break
+        }
+    }
+    (val, i)
+}
+
+priv fn parse_hunk_range(s: str) -> (u64, u64) {
+    let (start, used) = parse_u64_prefix(s)
+    if used < s.len() && s.byte(used) == ',' {
+        let (cnt, _) = parse_u64_prefix(s[(used + 1)..s.len()])
+        return (start, cnt)
+    }
+    (start, 1)
+}
+
+/// Parses `@@ -a,b +c,d @@ ...` into `(old_start, old_count, new_start, new_count)`.
+pub fn parse_hunk_header(line: str) -> Option<(u64, u64, u64, u64)> {
+    if !line.starts_with("@@ -") { return .None }
+    let rest = line[4..line.len()]
+    let sp: u64 = 0
+    while sp < rest.len() && rest.byte(sp) != ' ' { sp += 1 }
+    if sp >= rest.len() { return .None }
+    let (old_s, old_c) = parse_hunk_range(rest[0..sp])
+    let after = rest[(sp + 1)..rest.len()]
+    if !after.starts_with("+") { return .None }
+    let after_plus = after[1..after.len()]
+    let sp2: u64 = 0
+    while sp2 < after_plus.len() && after_plus.byte(sp2) != ' ' { sp2 += 1 }
+    let (new_s, new_c) = parse_hunk_range(after_plus[0..sp2])
+    .Some((old_s, old_c, new_s, new_c))
+}
+
+priv fn strip_ab_prefix(p: str) -> str {
+    if p == "/dev/null" { return "" }
+    if p.starts_with("a/") || p.starts_with("b/") { return p[2..p.len()].clone() }
+    p.clone()
+}
+
+/// Parses multi-file unified `git diff` output into structured `FileDiff` entries.
+pub fn parse_unified_diff(raw: str) -> Vec<FileDiff> {
+    let lines = split_lines_keep_content(raw)
+    let files: Vec<FileDiff> = []
+    let in_hunk = false
+    let old_ln: u64 = 0
+    let new_ln: u64 = 0
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("diff --git ") {
+            let fd_new = FileDiff { old_path: "", new_path: "" }
+            fd_new.header_lines.push(line.clone())
+            let body = line[11..line.len()]
+            if body.starts_with("a/") {
+                let marker = (try body.find(" b/")).ok()
+                if marker is .Some(pos) {
+                    fd_new.old_path = body[2..pos].clone()
+                    fd_new.new_path = body[(pos + 3)..body.len()].clone()
+                }
+            }
+            files.push(move fd_new)
+            in_hunk = false
+            continue
+        }
+        if files.is_empty() {
+            continue
+        }
+        let fi = files.len() - 1
+        if line.starts_with("@@ -") {
+            if parse_hunk_header(line) is .Some((os, oc, ns, nc)) {
+                old_ln = os
+                new_ln = ns
+                files[fi].hunks.push(Hunk { header: line.clone(), old_start: os, old_count: oc, new_start: ns, new_count: nc })
+                in_hunk = true
+            }
+            continue
+        }
+        if in_hunk && !files[fi].hunks.is_empty() {
+            let hi = files[fi].hunks.len() - 1
+            if line.starts_with("+") {
+                files[fi].hunks[hi].lines.push(DiffLine { kind: .Add, old_line: .None, new_line: .Some(new_ln), text: line[1..line.len()].clone() })
+                new_ln += 1
+            } else if line.starts_with("-") {
+                files[fi].hunks[hi].lines.push(DiffLine { kind: .Del, old_line: .Some(old_ln), new_line: .None, text: line[1..line.len()].clone() })
+                old_ln += 1
+            } else if line.starts_with(" ") {
+                files[fi].hunks[hi].lines.push(DiffLine { kind: .Context, old_line: .Some(old_ln), new_line: .Some(new_ln), text: line[1..line.len()].clone() })
+                old_ln += 1
+                new_ln += 1
+            } else if line.starts_with("\\") {
+                files[fi].hunks[hi].lines.push(DiffLine { kind: .NoNewline, old_line: .None, new_line: .None, text: line.clone() })
+            } else if line.is_empty() {
+                files[fi].hunks[hi].lines.push(DiffLine { kind: .Context, old_line: .Some(old_ln), new_line: .Some(new_ln), text: "" })
+                old_ln += 1
+                new_ln += 1
+            }
+            continue
+        }
+        if line.starts_with("--- ") {
+            files[fi].old_path = strip_ab_prefix(line[4..line.len()].clone())
+            if line == "--- /dev/null" { files[fi].is_new = true }
+            files[fi].header_lines.push(line.clone())
+        } else if line.starts_with("+++ ") {
+            files[fi].new_path = strip_ab_prefix(line[4..line.len()].clone())
+            if line == "+++ /dev/null" { files[fi].is_deleted = true }
+            files[fi].header_lines.push(line.clone())
+        } else if line.starts_with("new file mode") {
+            files[fi].is_new = true
+            files[fi].header_lines.push(line.clone())
+        } else if line.starts_with("deleted file mode") {
+            files[fi].is_deleted = true
+            files[fi].header_lines.push(line.clone())
+        } else if line.starts_with("rename from ") {
+            files[fi].is_rename = true
+            files[fi].old_path = line[12..line.len()].clone()
+            files[fi].header_lines.push(line.clone())
+        } else if line.starts_with("rename to ") {
+            files[fi].is_rename = true
+            files[fi].new_path = line[10..line.len()].clone()
+            files[fi].header_lines.push(line.clone())
+        } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            files[fi].is_binary = true
+            files[fi].header_lines.push(line.clone())
+        } else {
+            files[fi].header_lines.push(line.clone())
+        }
+    }
+    files
+}
+
+/// Projects a `FileDiff` into side-by-side rows preserving `(hunk_idx, line_idx)` back-references
+/// so line staging works identically in both Unified and Side-by-Side modes.
+pub fn to_side_by_side(fd: FileDiff) -> Vec<SideBySideRow> {
+    let rows: Vec<SideBySideRow> = []
+    for hi in 0..fd.hunks.len() {
+        let h = fd.hunks[hi]
+        rows.push(SideBySideRow { is_hunk_header: true, header: h.header.clone() })
+        let li: u64 = 0
+        while li < h.lines.len() {
+            let ln = h.lines[li]
+            match ln.kind {
+                .Context => {
+                    rows.push(SideBySideRow {
+                        left_num: ln.old_line,
+                        left_text: ln.text.clone(),
+                        left_kind: .Context,
+                        left_hunk: .Some(hi),
+                        left_line: .Some(li),
+                        right_num: ln.new_line,
+                        right_text: ln.text.clone(),
+                        right_kind: .Context,
+                        right_hunk: .Some(hi),
+                        right_line: .Some(li),
+                    })
+                    li += 1
+                }
+                .Del => {
+                    // Pair consecutive Del and Add blocks side-by-side.
+                    let dels: Vec<u64> = []
+                    while li < h.lines.len() && h.lines[li].kind == .Del {
+                        dels.push(li)
+                        li += 1
+                    }
+                    let adds: Vec<u64> = []
+                    while li < h.lines.len() && h.lines[li].kind == .Add {
+                        adds.push(li)
+                        li += 1
+                    }
+                    let pairs = std.num.max(dels.len(), adds.len())
+                    for p in 0..pairs {
+                        let r = SideBySideRow {}
+                        if p < dels.len() {
+                            let di = dels[p]
+                            let dl = h.lines[di]
+                            r.left_num = dl.old_line
+                            r.left_text = dl.text.clone()
+                            r.left_kind = .Del
+                            r.left_hunk = .Some(hi)
+                            r.left_line = .Some(di)
+                        }
+                        if p < adds.len() {
+                            let ai = adds[p]
+                            let al = h.lines[ai]
+                            r.right_num = al.new_line
+                            r.right_text = al.text.clone()
+                            r.right_kind = .Add
+                            r.right_hunk = .Some(hi)
+                            r.right_line = .Some(ai)
+                        }
+                        rows.push(move r)
+                    }
+                }
+                .Add => {
+                    rows.push(SideBySideRow {
+                        right_num: ln.new_line,
+                        right_text: ln.text.clone(),
+                        right_kind: .Add,
+                        right_hunk: .Some(hi),
+                        right_line: .Some(li),
+                    })
+                    li += 1
+                }
+                _ => {
+                    li += 1
+                }
+            }
+        }
+    }
+    rows
+}
+
+priv fn patch_file_header(fd: FileDiff) -> str {
+    let old_p = if fd.is_new { "/dev/null" } else { "a/${if fd.old_path.is_empty() { fd.new_path } else { fd.old_path }}" }
+    let new_p = if fd.is_deleted { "/dev/null" } else { "b/${if fd.new_path.is_empty() { fd.old_path } else { fd.new_path }}" }
+    let out = ""
+    out.push("diff --git a/${if fd.new_path.is_empty() { fd.old_path } else { fd.new_path }} b/${if fd.new_path.is_empty() { fd.old_path } else { fd.new_path }}\n")
+    out.push("--- $old_p\n")
+    out.push("+++ $new_p\n")
+    out
+}
+
+/// Builds a valid unified patch for staging or unstaging one complete hunk.
+pub fn build_hunk_patch(fd: FileDiff, hunk_idx: u64) -> Option<str> {
+    if hunk_idx >= fd.hunks.len() { return .None }
+    let h = fd.hunks[hunk_idx]
+    let out = patch_file_header(fd)
+    out.push("@@ -${h.old_start},${h.old_count} +${h.new_start},${h.new_count} @@\n")
+    for ln in h.lines {
+        match ln.kind {
+            .Context => { out.push(" "); out.push(ln.text); out.push("\n") }
+            .Add => { out.push("+"); out.push(ln.text); out.push("\n") }
+            .Del => { out.push("-"); out.push(ln.text); out.push("\n") }
+            .NoNewline => { out.push(ln.text); out.push("\n") }
+            _ => {}
+        }
+    }
+    .Some(move out)
+}
+
+priv fn is_line_selected(selected_lines: [u64], idx: u64) -> bool {
+    for s in selected_lines {
+        if s == idx { return true }
+    }
+    false
+}
+
+/// Builds a minimal unified patch containing only `selected_lines` (indices into `h.lines`).
+/// When `reverse` is false (staging): unselected `+` lines are dropped, unselected `-` become context.
+/// When `reverse` is true (unstaging): unselected `+` become context, unselected `-` are dropped.
+pub fn build_lines_patch(fd: FileDiff, hunk_idx: u64, selected_lines: [u64], reverse: bool) -> Option<str> {
+    if hunk_idx >= fd.hunks.len() { return .None }
+    let h = fd.hunks[hunk_idx]
+    let body = ""
+    let old_count: u64 = 0
+    let new_count: u64 = 0
+    let changed: u64 = 0
+    for i in 0..h.lines.len() {
+        let ln = h.lines[i]
+        let sel = is_line_selected(selected_lines, i)
+        match ln.kind {
+            .Context => {
+                body.push(" ")
+                body.push(ln.text)
+                body.push("\n")
+                old_count += 1
+                new_count += 1
+            }
+            .Add => {
+                if sel {
+                    body.push("+")
+                    body.push(ln.text)
+                    body.push("\n")
+                    new_count += 1
+                    changed += 1
+                } else if reverse {
+                    body.push(" ")
+                    body.push(ln.text)
+                    body.push("\n")
+                    old_count += 1
+                    new_count += 1
+                }
+            }
+            .Del => {
+                if sel {
+                    body.push("-")
+                    body.push(ln.text)
+                    body.push("\n")
+                    old_count += 1
+                    changed += 1
+                } else if !reverse {
+                    body.push(" ")
+                    body.push(ln.text)
+                    body.push("\n")
+                    old_count += 1
+                    new_count += 1
+                }
+            }
+            .NoNewline => {
+                body.push(ln.text)
+                body.push("\n")
+            }
+            _ => {}
+        }
+    }
+    if changed == 0 { return .None }
+    let out = patch_file_header(fd)
+    out.push("@@ -${h.old_start},$old_count +${h.new_start},$new_count @@\n")
+    out.push(body)
+    .Some(move out)
+}
+
+/// Counts total `(additions, deletions)` across a `FileDiff`.
+pub fn diff_stats(fd: FileDiff) -> (u64, u64) {
+    let adds: u64 = 0
+    let dels: u64 = 0
+    for h in fd.hunks {
+        for ln in h.lines {
+            if ln.kind == .Add { adds += 1 }
+            else if ln.kind == .Del { dels += 1 }
+        }
+    }
+    (adds, dels)
+}

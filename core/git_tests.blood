@@ -1,0 +1,157 @@
+namespace vein_core
+
+priv fn init_test_repo(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { VeinError } {
+    let _ = run_git(dir, ["init", "-b", "main"])?
+    let _ = run_git(dir, ["config", "user.name", "Vein Test"])?
+    let _ = run_git(dir, ["config", "user.email", "test@vein.local"])?
+    let _ = run_git(dir, ["config", "commit.gpgsign", "false"])?
+}
+
+priv fn write_file(dir: str, rel: str, text: str) needs { std.sys.Fs } fails { VeinError } {
+    let full = std.path.join(dir, rel)
+    std.sys.Fs.write_atomic(full, text) catch { e => fail .IoFailed { detail: "${e.path}: ${e.kind}" } }
+}
+
+test "parse_git_version enforces Git 2.43 minimum" {
+    assert parse_git_version("git version 2.43.0") is .Some(_)
+    if parse_git_version("git version 2.42.9") is .Some((maj, min, _, _)) {
+        assert !git_version_supported(maj, min)
+    } else {
+        assert false
+    }
+    if parse_git_version("git version 2.56.1") is .Some((maj, min, _, _)) {
+        assert git_version_supported(maj, min)
+    } else {
+        assert false
+    }
+}
+
+test "real git workflow: staging lines, commit/amend, branch, merge, snapshot+undo without stash" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.with_prefix("vein-git")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+        let opened = open_repo(repo)?
+        assert !opened.is_empty()
+
+        write_file(repo, "app.txt", "line1\nline2\nline3\n")?
+        stage_file(repo, "app.txt")?
+        git_commit(repo, "initial", false)?
+
+        // Line-level staging: modify line1 and add line4, stage only the first change.
+        write_file(repo, "app.txt", "line1-mod\nline2\nline3\nline4\n")?
+        let diffs = working_diff(repo, "app.txt", false, false)?
+        assert diffs.len() == 1
+        let line_idx: u64 = 0
+        let found_add = false
+        for i in 0..diffs[0].hunks[0].lines.len() {
+            if diffs[0].hunks[0].lines[i].kind == .Add && diffs[0].hunks[0].lines[i].text == "line4" {
+                line_idx = i
+                found_add = true
+            }
+        }
+        assert found_add
+        stage_lines(repo, diffs[0], 0, [line_idx])?
+        let staged_d = working_diff(repo, "app.txt", true, false)?
+        assert staged_d.len() == 1
+        assert staged_d[0].hunks[0].lines.len() > 0
+
+        // Unstage line, then discard via Snapshot + Undo and verify zero git stash entries!
+        unstage_all(repo)?
+        write_file(repo, "untracked.txt", "keep me safely\n")?
+        let undo = UndoStack {}
+        let action = discard_with_snapshot(repo, "discard test", ["app.txt", "untracked.txt"])?
+        undo.push(move action)
+        assert (stash_list(repo)?).len() == 0
+        assert !(std.sys.Fs.exists(std.path.join(repo, "untracked.txt")) catch { _ => true })
+
+        let popped = undo.pop_and_apply(repo)?
+        assert popped is .Some(_)
+        let restored = std.sys.Fs.read_text(std.path.join(repo, "untracked.txt")) catch { _ => "" }
+        assert restored == "keep me safely\n"
+        let app_restored = std.sys.Fs.read_text(std.path.join(repo, "app.txt")) catch { _ => "" }
+        assert app_restored.contains("line4")
+
+        // Pull strategy config & remember per repo.
+        assert get_pull_strategy(repo) == .Unset
+        set_pull_strategy(repo, .Rebase)?
+        assert get_pull_strategy(repo) == .Rebase
+
+        // Branches, tags, log, blame, stash, commit, amend.
+        create_branch(repo, "feat", "", true)?
+        write_file(repo, "feat.txt", "hello feat\n")?
+        stage_file(repo, "feat.txt")?
+        git_commit(repo, "feat commit", false)?
+        git_commit(repo, "feat commit amended", true)?
+        create_tag(repo, "v0.1", "", "release")?
+        let commits = log_commits(repo, 20, 0)?
+        assert commits.len() == 2
+        assert commits[0].subject == "feat commit amended"
+        let blame = git_blame(repo, "feat.txt", "")?
+        assert blame.len() == 1
+        assert blame[0].text == "hello feat"
+        assert (list_branches(repo)?).len() == 2
+        assert (list_tags(repo)?).len() == 1
+    }
+}
+
+test "real git: conflict resolution, interactive rebase, and worktree lifecycle" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.with_prefix("vein-rw")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        std.sys.Fs.create_dir(repo)?
+        init_test_repo(repo)?
+
+        write_file(repo, "c.txt", "base\n")?
+        stage_file(repo, "c.txt")?
+        git_commit(repo, "base", false)?
+        let base_oid = head_oid(repo)
+
+        // Create two conflicting branches.
+        create_branch(repo, "topic", "", true)?
+        write_file(repo, "c.txt", "theirs\n")?
+        stage_file(repo, "c.txt")?
+        git_commit(repo, "topic change", false)?
+        checkout_branch(repo, "main")?
+        write_file(repo, "c.txt", "ours\n")?
+        stage_file(repo, "c.txt")?
+        git_commit(repo, "main change", false)?
+
+        let merge_res = try git_merge(repo, "topic")
+        assert merge_res is .Err(_)
+        let cf = load_conflict(repo, "c.txt")?
+        assert cf.hunks.len() == 1
+        resolve_hunk(mut cf, 0, .Theirs, "")
+        save_and_mark_resolved(repo, cf)?
+        git_commit(repo, "resolved merge", false)?
+        let resolved_txt = std.sys.Fs.read_text(std.path.join(repo, "c.txt")) catch { _ => "" }
+        assert resolved_txt == "theirs\n"
+
+        // Interactive rebase: add two commits on a branch, drop first and reword second.
+        create_branch(repo, "rb", base_oid, true)?
+        write_file(repo, "r1.txt", "1\n")?
+        stage_file(repo, "r1.txt")?
+        git_commit(repo, "drop me", false)?
+        write_file(repo, "r2.txt", "2\n")?
+        stage_file(repo, "r2.txt")?
+        git_commit(repo, "old msg", false)?
+        let items = list_rebase_items(repo, base_oid)?
+        assert items.len() == 2
+        items[0].action = .Drop
+        items[1].action = .Reword
+        items[1].new_message = "rewritten msg"
+        run_interactive_rebase(repo, base_oid, items)?
+        let rb_log = run_git(repo, ["log", "--format=%s", "$base_oid..HEAD"])?
+        assert rb_log.stdout.trim() == "rewritten msg"
+
+        // Worktree add, list, remove.
+        let wt_path = tmp.join("wt1")?
+        add_worktree(repo, wt_path, "wt-branch", true)?
+        let wts = list_worktrees(repo)?
+        assert wts.len() == 2
+        remove_worktree(repo, wt_path)?
+        assert (list_worktrees(repo)?).len() == 1
+    }
+}

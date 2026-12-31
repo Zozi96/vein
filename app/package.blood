@@ -1,0 +1,16 @@
+/// Vein desktop Git client on pkg/ui 0.0.28 (ADR-0001: pinned, no fork).
+Package {
+    name: "vein"
+    version: "0.1.0"
+    entry: "vein.main"
+    caps: [.Fs, .Process, .Env, .Clock, .Stdio]
+    test_caps: [.Fs, .Process, .Env, .Clock, .Stdio]
+    deps: [
+        Dep { name: "vein_core", source: .Workspace, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+}

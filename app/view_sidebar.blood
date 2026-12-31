@@ -1,0 +1,108 @@
+/// Left sidebar: Local & remote Branches (with drag-and-drop -> menu), Tags, Stashes,
+/// Submodules, Worktrees, and Git LFS indicator.
+namespace vein
+
+priv fn matches_branch_filter(name: str, filter: str) -> bool {
+    let f = filter.trim()
+    if f.is_empty() { return true }
+    let n_low = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' { n_low.push_byte(c + 32) } else { n_low.push_byte(c) }
+    }
+    let f_low = ""
+    for i in 0..f.len() {
+        let c = f.byte(i)
+        if c >= 'A' && c <= 'Z' { f_low.push_byte(c + 32) } else { f_low.push_byte(c) }
+    }
+    n_low.contains(f_low)
+}
+
+pub fn draw_sidebar(s: AppState, tab: RepoTabState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let st = v.style(panel_style(COLOR_SURFACE))
+    let hdr_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(11.0), pad: ui.Insets.xy(8.0, 4.0) })
+    let row_idle = v.style(ui.Style { bg: .Some(rgb(COLOR_SURFACE)), hover_bg: .Some(rgb(COLOR_HOVER)), color: .Some(rgb(COLOR_TEXT)), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), font: font_sans(12.0) })
+    let row_head = v.style(ui.Style { bg: .Some(rgb(0x36141Cu32)), border_w: 1.0, border: .Some(rgb(COLOR_CURRENT_LANE)), color: .Some(rgb(COLOR_TEXT)), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), font: font_sans(12.0) })
+    let mini_btn = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), hover_bg: .Some(rgb(COLOR_HOVER)), color: .Some(rgb(COLOR_MUTED)), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0), font: font_sans(10.0) })
+    let dim_st = v.style(ui.Style { color: .Some(rgb(COLOR_DIM)), font: font_sans(11.0), pad: ui.Insets.xy(8.0, 2.0) })
+
+    v.scroll("sidebar", ui.Box { w: .Fixed { pt: 230.0 }, h: .Fill, gap: 6.0, pad: ui.Insets.all(6.0), style: st }) { mut v =>
+        v.field("branch_filter", vein_core.tr(loc, .SearchBranches), tab.branch_filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 } }) { move t => .SetBranchFilter { text: move t } }
+
+        // Local Branches
+        v.text("hdr_branches", vein_core.tr(loc, .SectionBranches), hdr_st)
+        for i in 0..tab.branches.len() {
+            let b = tab.branches[i]
+            if b.is_remote || !matches_branch_filter(b.name, tab.branch_filter) { continue }
+            let ab = if b.ahead > 0 || b.behind > 0 { " ↑${b.ahead}↓${b.behind}" } else { "" }
+            let label = if b.is_head { "● ${b.name}$ab" } else { "  ${b.name}$ab" }
+            let rst = if b.is_head { row_head } else { row_idle }
+            v.row_at("lbr", i, ui.Box { w: .Fill, align: .Center, gap: 3.0 }) { mut v =>
+                v.button_styled("chk", label, rst, .CheckoutBranch { name: b.name.clone() })
+                if !b.is_head {
+                    // Drag start / drop target opens Branch menu (never acts directly).
+                    v.button_styled("act", "⋯", mini_btn, .BranchDragStart { name: b.name.clone() })
+                    v.button_styled("drp", "↘", mini_btn, .BranchDropOn { target: b.name.clone() })
+                }
+            }
+        }
+
+        // Remote Branches
+        v.text("hdr_rbranches", vein_core.tr(loc, .SectionRemoteBranches), hdr_st)
+        for i in 0..tab.branches.len() {
+            let b = tab.branches[i]
+            if !b.is_remote || !matches_branch_filter(b.name, tab.branch_filter) { continue }
+            v.button_styled("rbr_$i", b.name, row_idle, .CheckoutBranch { name: b.name.clone() })
+        }
+
+        // Tags
+        v.text("hdr_tags", vein_core.tr(loc, .SectionTags), hdr_st)
+        if tab.tags.is_empty() {
+            v.text("no_tags", "—", dim_st)
+        } else {
+            for i in 0..tab.tags.len() {
+                let t = tab.tags[i]
+                v.button_styled("tag_$i", "◇ ${t.name}", row_idle, .Noop)
+            }
+        }
+
+        // Stashes
+        v.text("hdr_stash", vein_core.tr(loc, .SectionStashes), hdr_st)
+        for i in 0..tab.stashes.len() {
+            let st_entry = tab.stashes[i]
+            v.row_at("sth", i, ui.Box { w: .Fill, align: .Center, gap: 3.0 }) { mut v =>
+                v.text("msg", st_entry.message, dim_st)
+                v.button_styled("pop", "pop", mini_btn, .StashPop { reference: st_entry.reference.clone() })
+            }
+        }
+
+        // Submodules (open in own tab)
+        v.text("hdr_sub", vein_core.tr(loc, .SectionSubmodules), hdr_st)
+        if !tab.submodules.is_empty() {
+            v.button_styled("sub_upd", vein_core.tr(loc, .SubmoduleUpdate), mini_btn, .UpdateSubmodules)
+            for i in 0..tab.submodules.len() {
+                let sm = tab.submodules[i]
+                v.button_styled("sub_$i", "${sm.name} (${sm.status})", row_idle, .OpenSubmoduleTab { path: std.path.join(tab.tab.path, sm.path) })
+            }
+        }
+
+        // Worktrees (open in own tab)
+        v.text("hdr_wt", vein_core.tr(loc, .SectionWorktrees), hdr_st)
+        v.button_styled("wt_add", "+ ${vein_core.tr(loc, .WorktreeAdd)}", mini_btn, .OpenModal { modal: .AddWorktree })
+        for i in 0..tab.worktrees.len() {
+            let wt = tab.worktrees[i]
+            let label = if wt.branch.is_empty() { vein_core.repo_display_name(wt.path) } else { wt.branch.clone() }
+            v.button_styled("wt_$i", label, row_idle, .OpenWorktreeTab { path: wt.path.clone() })
+        }
+
+        // Git LFS indicator
+        if s.lfs_installed || !tab.lfs_files.is_empty() {
+            v.text("hdr_lfs", "${vein_core.tr(loc, .SectionLfs)} (${tab.lfs_files.len()})", hdr_st)
+            v.row("lfs_btns", ui.Box { gap: 4.0 }) { mut v =>
+                v.button_styled("lfs_f", vein_core.tr(loc, .LfsFetch), mini_btn, .LfsFetch)
+                v.button_styled("lfs_p", vein_core.tr(loc, .LfsPull), mini_btn, .LfsPull)
+            }
+        }
+    }
+}

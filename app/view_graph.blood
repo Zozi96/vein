@@ -1,0 +1,115 @@
+/// Virtualized Graph pane with canvas-drawn Lanes.
+/// The current HEAD Lane renders thicker in #E8304F with a soft crimson glow.
+/// Other Lanes retain their assigned colour even after their Branches are deleted.
+namespace vein
+
+priv const GRAPH_VISIBLE_ROWS: u64 = 18
+
+pub fn draw_graph_pane(s: AppState, tab: RepoTabState, mut v: ui.View<Msg>) {
+    let loc = s.locale
+    let st = v.style(panel_style(COLOR_BG))
+    let hdr_st = v.style(ui.Style { bg: .Some(rgb(COLOR_SURFACE)), pad: ui.Insets.xy(10.0, 4.0), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)) })
+    let hdr_txt = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_sans(11.0) })
+    let row_sel = v.style(ui.Style { bg: .Some(rgb(0x2D161Cu32)), pad: ui.Insets.xy(6.0, 2.0) })
+    let row_idle = v.style(ui.Style { bg: .Some(rgb(COLOR_BG)), hover_bg: .Some(rgb(COLOR_SURFACE)), pad: ui.Insets.xy(6.0, 2.0) })
+    let subj_st = v.style(ui.Style { color: .Some(rgb(COLOR_TEXT)), font: font_sans(12.0) })
+    let meta_st = v.style(ui.Style { color: .Some(rgb(COLOR_MUTED)), font: font_mono(11.0) })
+    let pill_head = v.style(ui.Style { bg: .Some(rgb(0x4A1220u32)), border_w: 1.0, border: .Some(rgb(COLOR_CURRENT_LANE)), color: .Some(rgb(COLOR_TEXT)), radius: 4.0, pad: ui.Insets.xy(5.0, 1.0), font: font_sans(10.0) })
+    let pill_ref = v.style(ui.Style { bg: .Some(rgb(COLOR_ELEVATED)), border_w: 1.0, border: .Some(rgb(COLOR_BORDER)), color: .Some(rgb(COLOR_MUTED)), radius: 4.0, pad: ui.Insets.xy(5.0, 1.0), font: font_sans(10.0) })
+
+    v.col("graph_pane", ui.Box { w: .Fill, h: .Fixed { pt: 290.0 }, style: st }) { mut v =>
+        v.row("graph_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+            v.text("gh_title", "${vein_core.tr(loc, .PaneGraph)} (${tab.commits.len()})", hdr_txt)
+            let state_badge = if tab.pending.rebasing { vein_core.tr(loc, .StatusRebasing) }
+                else if tab.pending.merging { vein_core.tr(loc, .StatusMerging) }
+                else if tab.pending.detached { vein_core.tr(loc, .StatusDetached) }
+                else { tab.pending.branch_name.clone() }
+            v.text("gh_state", state_badge, hdr_txt)
+        }
+
+        let start = tab.graph_scroll.top
+        let end = std.num.min(start + GRAPH_VISIBLE_ROWS, tab.commits.len())
+        if tab.commits.is_empty() {
+            v.text("graph_empty", vein_core.tr(loc, .NoCommitSelected), meta_st)
+        } else {
+            v.col("graph_rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for i in start..end {
+                    let c = tab.commits[i]
+                    let is_sel = match tab.selected_commit_idx { .Some(si) => si == i, .None => false }
+                    let rst = if is_sel { row_sel } else { row_idle }
+                    let has_gr = i < tab.graph_rows.len()
+                    let lane_w: f32 = if has_gr {
+                        std.num.clamp((tab.graph_rows[i].max_lanes + 1).to_f32() * LANE_STEP + 10.0, 48.0, 160.0)
+                    } else { 48.0 }
+
+                    v.row_at("gr", i, ui.Box { w: .Fill, h: .Fixed { pt: GRAPH_ROW_H }, align: .Center, gap: 6.0, style: rst }) { mut v =>
+                        if has_gr {
+                            let gr = tab.graph_rows[i]
+                            v.canvas_static("ln_$i", ui.Size { w: lane_w, h: GRAPH_ROW_H }) { mut ctx =>
+                                let mid_y = GRAPH_ROW_H * 0.5
+                                let cx = 12.0 + gr.lane.to_f32() * LANE_STEP
+                                // Pass-through active Lanes.
+                                for k in 0..gr.active_lanes.len() {
+                                    let al = gr.active_lanes[k]
+                                    if al == gr.lane { continue }
+                                    let ax = 12.0 + al.to_f32() * LANE_STEP
+                                    let col_hex = lane_color_hex(gr.active_colors[k], gr.active_current[k])
+                                    let w: f32 = if gr.active_current[k] { 2.8 } else { 1.7 }
+                                    if gr.active_current[k] {
+                                        ctx.line(ui.canvas.Pt { x: ax, y: 0.0 }, ui.canvas.Pt { x: ax, y: GRAPH_ROW_H }, ui.canvas.StrokeStyle { width: 6.0, ink: rgba(COLOR_CURRENT_LANE, 0.20) })
+                                    }
+                                    ctx.line(ui.canvas.Pt { x: ax, y: 0.0 }, ui.canvas.Pt { x: ax, y: GRAPH_ROW_H }, ui.canvas.StrokeStyle { width: w, ink: rgb(col_hex) })
+                                }
+                                // Top edges arriving at this commit.
+                                for e in gr.top_edges {
+                                    let fx = 12.0 + e.from_lane.to_f32() * LANE_STEP
+                                    let tx = 12.0 + e.to_lane.to_f32() * LANE_STEP
+                                    let hex = lane_color_hex(e.color_idx, e.is_current)
+                                    let w: f32 = if e.is_current { 3.0 } else { 1.8 }
+                                    if e.is_current {
+                                        ctx.quad_bezier(ui.canvas.Pt { x: fx, y: 0.0 }, ui.canvas.Pt { x: fx, y: mid_y * 0.6 }, ui.canvas.Pt { x: tx, y: mid_y }, ui.canvas.StrokeStyle { width: 6.5, ink: rgba(COLOR_CURRENT_LANE, 0.22) })
+                                    }
+                                    ctx.quad_bezier(ui.canvas.Pt { x: fx, y: 0.0 }, ui.canvas.Pt { x: fx, y: mid_y * 0.6 }, ui.canvas.Pt { x: tx, y: mid_y }, ui.canvas.StrokeStyle { width: w, ink: rgb(hex) })
+                                }
+                                // Bottom edges descending to parents.
+                                for e in gr.bottom_edges {
+                                    let fx = 12.0 + e.from_lane.to_f32() * LANE_STEP
+                                    let tx = 12.0 + e.to_lane.to_f32() * LANE_STEP
+                                    let hex = lane_color_hex(e.color_idx, e.is_current)
+                                    let w: f32 = if e.is_current { 3.0 } else { 1.8 }
+                                    if e.is_current {
+                                        ctx.quad_bezier(ui.canvas.Pt { x: fx, y: mid_y }, ui.canvas.Pt { x: tx, y: mid_y + 6.0 }, ui.canvas.Pt { x: tx, y: GRAPH_ROW_H }, ui.canvas.StrokeStyle { width: 6.5, ink: rgba(COLOR_CURRENT_LANE, 0.22) })
+                                    }
+                                    ctx.quad_bezier(ui.canvas.Pt { x: fx, y: mid_y }, ui.canvas.Pt { x: tx, y: mid_y + 6.0 }, ui.canvas.Pt { x: tx, y: GRAPH_ROW_H }, ui.canvas.StrokeStyle { width: w, ink: rgb(hex) })
+                                }
+                                // Commit node dot (glowing halo for current Lane).
+                                let node_hex = lane_color_hex(gr.color_idx, gr.is_current)
+                                if gr.is_current {
+                                    ctx.ring(ui.canvas.Pt { x: cx, y: mid_y }, 6.5, 0.0, 6.2831853, 1.0, ui.canvas.StrokeStyle { width: 3.0, ink: rgba(COLOR_CURRENT_LANE, 0.28) })
+                                }
+                                let rad: f32 = if gr.is_merge { 4.8 } else { 4.0 }
+                                ctx.ring(ui.canvas.Pt { x: cx, y: mid_y }, rad, 0.0, 6.2831853, 1.0, ui.canvas.StrokeStyle { width: 2.2, ink: rgb(node_hex) })
+                            }
+                        }
+                        for r in 0..c.refs.len() {
+                            let rf = c.refs[r]
+                            let pst = if rf.contains("HEAD") { pill_head } else { pill_ref }
+                            v.text("ref_$r", rf, pst)
+                        }
+                        v.text("subj", c.subject, subj_st)
+                        v.text("auth", c.author, meta_st)
+                        v.text("date", c.date_short, meta_st)
+                        v.text("sha", c.short_oid, meta_st)
+                        v.on_click(.SelectCommit { idx: i })
+                    }
+                }
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Wheel { dy, .. } => .Send(.GraphScroll { dy_rows: dy / GRAPH_ROW_H })
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}

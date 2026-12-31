@@ -1,0 +1,12 @@
+namespace vein_core
+
+test "highlight_line supports pkg/syntax languages and leaves unknown plain" {
+    assert syntax_lang_for_path("main.rs") == "rs"
+    assert syntax_lang_for_path("app.blood") == "blood"
+    assert syntax_lang_for_path("notes.unknownext") == ""
+    let rs_spans = highlight_line("main.rs", "fn main() {}")
+    assert rs_spans.len() > 1
+    let plain_spans = highlight_line("README.unknownext", "hello world")
+    assert plain_spans.len() == 1
+    assert plain_spans[0].tone == .Plain
+}

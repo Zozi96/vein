@@ -1,0 +1,19 @@
+namespace vein_core
+
+test "rebase reordering, action cycling, and todo formatting" {
+    let items: Vec<RebaseItem> = [
+        RebaseItem { oid: "aaa", short_oid: "aaa", subject: "first", action: .Pick },
+        RebaseItem { oid: "bbb", short_oid: "bbb", subject: "second", action: .Squash },
+        RebaseItem { oid: "ccc", short_oid: "ccc", subject: "third", action: .Drop },
+    ]
+    move_rebase_item(mut items, 2, 0)
+    assert items[0].oid == "ccc"
+    assert items[1].oid == "aaa"
+    assert items[2].oid == "bbb"
+    assert next_rebase_action(.Pick) == .Reword
+    assert next_rebase_action(.Drop) == .Pick
+    let todo = format_rebase_todo(items)
+    assert todo.contains("drop ccc third\n")
+    assert todo.contains("pick aaa first\n")
+    assert todo.contains("squash bbb second\n")
+}
